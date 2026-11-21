@@ -42,7 +42,48 @@ function seedData() {
       period: "2026-10", concept: "Desarrollo sitio web", amount: 10000,
       status: "pendiente", paidDate: "", notes: "", createdAt: Date.now() },
   ];
-  return { clients, services, charges };
+  return { clients, services, charges, accounts: seedAccounts(), expenseTemplates: seedExpenseTemplates(), expenses: [] };
+}
+
+/* ---------- Finanzas personales: cuentas y gastos ---------- */
+
+const EXP_CATS = ["Vivienda", "Servicios", "Comida", "Transporte", "Comunicaciones", "Suscripciones", "Gas", "Salud", "Otros"];
+const ACCT_TYPES = { efectivo: "Efectivo", debito: "Débito", credito: "Crédito" };
+
+function seedAccounts() {
+  return [
+    { id: "a-cash", name: "Efectivo", type: "efectivo", balance: 0, active: true },
+    { id: "a-tdd",  name: "TDD",     type: "debito",   balance: 0, active: true },
+    { id: "a-tdc",  name: "TDC",     type: "credito",  balance: 0, active: true },
+  ];
+}
+
+function seedExpenseTemplates() {
+  const t = (name, category, accountId) => ({
+    id: uid(), name, category, amount: 0, payDay: null, accountId,
+    startPeriod: currentPeriod(), active: true,
+  });
+  return [
+    t("Renta",      "Vivienda",        "a-tdd"),
+    t("Luz",        "Servicios",       "a-tdd"),
+    t("Internet",   "Servicios",       "a-tdc"),
+    t("Comida",     "Comida",          "a-tdd"),
+    t("Gasolina",   "Transporte",      "a-tdd"),
+    t("Celular",    "Comunicaciones",  "a-tdc"),
+    t("Apps",       "Suscripciones",   "a-tdc"),
+  ];
+}
+
+// Rellena las colecciones de finanzas en datos viejos (pre-gastos) o importados
+function ensureFinance(s) {
+  if (!Array.isArray(s.accounts)) s.accounts = seedAccounts();
+  if (!Array.isArray(s.expenseTemplates)) s.expenseTemplates = seedExpenseTemplates();
+  if (!Array.isArray(s.expenses)) s.expenses = [];
+  s.accounts.forEach(a => {
+    if (!ACCT_TYPES[a.type]) a.type = "efectivo";
+    if (typeof a.balance !== "number") a.balance = 0;
+  });
+  return s;
 }
 
 // Migra datos del modelo v1 (iguala única por cliente + payments)
@@ -82,8 +123,8 @@ function load() {
     const raw = localStorage.getItem(LS_KEY);
     if (raw) {
       const s = JSON.parse(raw);
-      if (s && Array.isArray(s.clients) && Array.isArray(s.charges)) return s;
-      if (s && Array.isArray(s.clients) && Array.isArray(s.payments)) return migrateV1(s);
+      if (s && Array.isArray(s.clients) && Array.isArray(s.charges)) return ensureFinance(s);
+      if (s && Array.isArray(s.clients) && Array.isArray(s.payments)) return ensureFinance(migrateV1(s));
     }
   } catch (e) { /* datos corruptos -> resembrar */ }
   // Semilla fresca: savedAt 0 y SIN push remoto, para que la nube siempre la reemplace
@@ -106,6 +147,7 @@ let ui = {
   cardRange: 1,   // 1 = mes | 3 = trimestre | 6 = semestre (anclado a la vista)
   sort: null,     // name-asc | name-desc | paid | pend | null
   selMonth: null, // mes elegido para las tarjetas cuando cardRange = 1
+  expMonth: currentPeriod(), // mes visible en la pestaña Gastos
 };
 
 /* ---------- Helpers ---------- */
@@ -193,6 +235,62 @@ function virtualPendings(toPeriod = currentPeriod()) {
       })));
 }
 
+/* ---------- Gastos: cuentas, plantilla fija y eventuales ---------- */
+
+const acctById = id => state.accounts.find(a => a.id === id);
+const expenseFor = (templateId, period) =>
+  state.expenses.find(e => e.templateId === templateId && e.period === period);
+
+// Efecto de un gasto PAGADO sobre el saldo de su cuenta:
+// débito/efectivo -> resta; crédito (TDC) -> suma al adeudo.
+function expenseAccountDelta(e) {
+  const a = acctById(e.accountId);
+  if (!a || e.status !== "pagado") return 0;
+  return a.type === "credito" ? e.amount : -e.amount;
+}
+
+function addExpenseContribution(e) {
+  const a = acctById(e.accountId);
+  if (a) a.balance += expenseAccountDelta(e);
+}
+
+function removeExpenseContribution(e) {
+  const a = acctById(e.accountId);
+  if (a && e.status === "pagado") a.balance -= a.type === "credito" ? e.amount : -e.amount;
+}
+
+// Marca un gasto pagado/pendiente materializando el registro si era virtual
+function setExpensePaid(e, paid, today = new Date().toISOString().slice(0, 10)) {
+  if (e.virtual) {
+    const t = state.expenseTemplates.find(x => x.id === e.templateId);
+    if (!t) return;
+    const rec = {
+      id: uid(), templateId: t.id, kind: "fijo",
+      concept: t.name, category: t.category, amount: t.amount,
+      period: e.period, status: paid ? "pagado" : "pendiente",
+      paidDate: paid ? today : "", accountId: t.accountId,
+      notes: "", createdAt: Date.now(),
+    };
+    if (paid) addExpenseContribution(rec);
+    state.expenses.push(rec);
+    return;
+  }
+  if ((e.status === "pagado") === paid) return;
+  if (paid) { e.status = "pagado"; if (!e.paidDate) e.paidDate = today; addExpenseContribution(e); }
+  else { removeExpenseContribution(e); e.status = "pendiente"; e.paidDate = ""; }
+}
+
+// Gastos fijos que "deberían" existir en `period` pero aún no se registran
+function virtualExpensePendings(period) {
+  return state.expenseTemplates
+    .filter(t => t.active && period >= t.startPeriod && !expenseFor(t.id, period))
+    .map(t => ({
+      id: null, virtual: true, templateId: t.id, kind: "fijo",
+      concept: t.name, category: t.category, amount: t.amount,
+      period, status: "pendiente", paidDate: "", accountId: t.accountId, notes: "",
+    }));
+}
+
 /* ---------- Render raíz ---------- */
 
 const view = document.getElementById("view");
@@ -200,6 +298,7 @@ const view = document.getElementById("view");
 function render() {
   document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.tab === ui.tab));
   if (ui.tab === "clientes") renderClientes();
+  else if (ui.tab === "gastos") renderGastos();
   else renderMensualidades();
 }
 
@@ -637,6 +736,378 @@ function renderClientes() {
   });
 }
 
+/* ---------- Vista: Gastos ---------- */
+
+function acctCardClass(a) {
+  if (a.type === "credito") return "red";          // TDC: saldo = adeudo
+  return a.balance < 0 ? "red" : "green";
+}
+
+function renderGastos() {
+  const now = currentPeriod();
+  const m = /^\d{4}-\d{2}$/.test(ui.expMonth || "") ? ui.expMonth : now;
+  ui.expMonth = m;
+  const monthName = periodLabel(m);
+
+  const accounts = state.accounts.filter(a => a.active !== false);
+  const templates = state.expenseTemplates.filter(t => t.active !== false);
+  const monthRecords = state.expenses.filter(e => e.period === m)
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+
+  const gastado = monthRecords.filter(e => e.status === "pagado").reduce((s, e) => s + e.amount, 0);
+  const porPagar = monthRecords.filter(e => e.status !== "pagado").reduce((s, e) => s + e.amount, 0)
+    + virtualExpensePendings(m).filter(v => v.period === m).reduce((s, v) => s + v.amount, 0);
+
+  // Filas del mes: plantilla fija (real o virtual) + eventuales del mes
+  const fixedRows = templates.map(t => {
+    if (m < t.startPeriod) return null;
+    const rec = expenseFor(t.id, m);
+    const e = rec || virtualExpensePendings(m).find(v => v.templateId === t.id);
+    if (!e) return null;
+    const st = effectiveStatus(e);
+    const a = acctById(e.accountId);
+    const pill = `<span class="pill ${st} clickable" data-exp="${e.virtual ? "V:" + t.id + "|" + m : e.id}">${STATUS_LABEL[st]}</span>`;
+    return `<tr>
+      <td><strong>${esc(e.concept)}</strong> <span class="muted" style="font-size:11px">· fijo</span></td>
+      <td class="muted">${esc(e.category || "—")}</td>
+      <td>${a ? esc(a.name) : '<span class="muted">—</span>'}</td>
+      <td class="num">${fmt(e.amount)}</td>
+      <td>${pill}</td>
+      <td style="white-space:nowrap">
+        ${rec ? `<button class="btn btn-ghost btn-small" data-exp-edit="${rec.id}">Editar</button>
+        <button class="btn btn-danger btn-small" data-exp-del="${rec.id}">Quitar</button>` : ""}
+      </td>
+    </tr>`;
+  }).filter(Boolean).join("");
+
+  const eventRows = monthRecords.filter(e => e.kind === "eventual").map(e => {
+    const st = effectiveStatus(e);
+    const a = acctById(e.accountId);
+    return `<tr>
+      <td><strong>${esc(e.concept)}</strong> <span class="muted" style="font-size:11px">· eventual</span></td>
+      <td class="muted">${esc(e.category || "—")}</td>
+      <td>${a ? esc(a.name) : '<span class="muted">—</span>'}</td>
+      <td class="num">${fmt(e.amount)}</td>
+      <td><span class="pill ${st} clickable" data-exp="${e.id}">${STATUS_LABEL[st]}</span></td>
+      <td style="white-space:nowrap">
+        <button class="btn btn-ghost btn-small" data-exp-edit="${e.id}">Editar</button>
+        <button class="btn btn-danger btn-small" data-exp-del="${e.id}">Quitar</button>
+      </td>
+    </tr>`;
+  }).join("");
+
+  view.innerHTML = `
+    <div class="toolbar">
+      <button class="btn btn-ghost btn-small" id="exp-prev">← ${MONTHS[monthOf(shiftPeriod(m, -1)) - 1]}</button>
+      <strong>${monthName}</strong>
+      <button class="btn btn-ghost btn-small" id="exp-next">${MONTHS[monthOf(shiftPeriod(m, 1)) - 1]} →</button>
+      ${m !== now ? `<button class="btn btn-ghost btn-small" id="exp-today">Ir a ${periodLabel(now)}</button>` : ""}
+      <span class="spacer"></span>
+      <span class="muted">Clic en el estatus: pagado ↔ pendiente · TDC suma al adeudo</span>
+    </div>
+
+    <div class="cards">
+      ${accounts.map(a => `<div class="card ${acctCardClass(a)}">
+        <div class="label">${esc(a.name)} · ${ACCT_TYPES[a.type] || a.type}</div>
+        <div class="value"><input type="number" step="0.01" class="acct-input" data-acct-balance="${a.id}" value="${a.balance}"></div>
+        <div class="hint">${a.type === "credito" ? "adeudo actual · edita el saldo base" : "saldo actual · edita el saldo base"}</div>
+      </div>`).join("")}
+      <div class="card green"><div class="label">Gastado · ${monthName}</div><div class="value">${fmt(gastado)}</div></div>
+      <div class="card amber"><div class="label">Por pagar · ${monthName}</div><div class="value">${fmt(porPagar)}</div></div>
+    </div>
+
+    <div class="section-title">Gastos de ${monthName}</div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Gasto</th><th>Categoría</th><th>Cuenta</th><th class="num">Monto</th><th>Estatus</th><th></th></tr></thead>
+      <tbody>
+        ${fixedRows}${eventRows}
+        ${!fixedRows && !eventRows ? `<tr><td colspan="6" class="empty-state">Sin gastos fijos ni eventuales este mes.</td></tr>` : ""}
+      </tbody>
+      <tfoot><tr>
+        <td colspan="3"><strong>Totales</strong></td>
+        <td class="num"><strong>${fmt(gastado + porPagar)}</strong></td>
+        <td colspan="2" class="muted" style="font-size:12px">pagado ${fmt(gastado)} · pendiente ${fmt(porPagar)}</td>
+      </tr></tfoot>
+    </table></div>
+
+    <div class="section-title">Gasto eventual</div>
+    <form id="exp-event-form" class="toolbar" style="align-items:flex-end">
+      <label class="muted" style="font-size:12px">Concepto<br><input type="text" id="ev-concept" required placeholder="Ej. súper, farmacia, regalo…" style="width:220px"></label>
+      <label class="muted" style="font-size:12px">Categoría<br><select id="ev-category">${EXP_CATS.map(c => `<option>${c}</option>`).join("")}</select></label>
+      <label class="muted" style="font-size:12px">Monto<br><input type="number" id="ev-amount" min="0" step="0.01" required placeholder="0" style="width:110px"></label>
+      <label class="muted" style="font-size:12px">Cuenta<br><select id="ev-account">${accounts.map(a => `<option value="${a.id}">${esc(a.name)}</option>`).join("")}</select></label>
+      <label class="muted" style="font-size:12px">Mes<br><input type="month" id="ev-period" value="${m}"></label>
+      <label class="muted" style="font-size:12px">Estatus<br><select id="ev-status"><option value="pagado">Pagado</option><option value="pendiente">Pendiente</option></select></label>
+      <button type="submit" class="btn btn-primary">Agregar</button>
+    </form>
+
+    <div class="section-title">Gastos fijos (plantilla mensual)</div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Nombre</th><th>Categoría</th><th>Monto</th><th>Cuenta</th><th>Día</th><th>Desde</th><th>Activo</th><th></th></tr></thead>
+      <tbody>
+        ${state.expenseTemplates.map(t => `<tr>
+          <td><input type="text" value="${esc(t.name)}" data-tpl-field="name" data-tid="${t.id}" style="width:160px"></td>
+          <td><select data-tpl-field="category" data-tid="${t.id}">${EXP_CATS.map(c => `<option${c === t.category ? " selected" : ""}>${c}</option>`).join("")}</select></td>
+          <td><input type="number" min="0" step="0.01" value="${t.amount}" data-tpl-field="amount" data-tid="${t.id}" style="width:100px"></td>
+          <td><select data-tpl-field="accountId" data-tid="${t.id}">${state.accounts.map(a => `<option value="${a.id}"${a.id === t.accountId ? " selected" : ""}>${esc(a.name)}</option>`).join("")}</select></td>
+          <td><input type="number" min="1" max="31" value="${t.payDay || ""}" data-tpl-field="payDay" data-tid="${t.id}" style="width:56px"></td>
+          <td><input type="month" value="${t.startPeriod}" data-tpl-field="startPeriod" data-tid="${t.id}"></td>
+          <td><input type="checkbox" ${t.active !== false ? "checked" : ""} data-tpl-field="active" data-tid="${t.id}"></td>
+          <td><button class="btn btn-danger btn-small" data-del-tpl="${t.id}">Quitar</button></td>
+        </tr>`).join("")}
+        <tr>
+          <td><input type="text" id="nt-name" placeholder="+ nuevo gasto fijo (ej. Agua, Netflix…)" style="width:200px"></td>
+          <td><select id="nt-category">${EXP_CATS.map(c => `<option>${c}</option>`).join("")}</select></td>
+          <td><input type="number" id="nt-amount" min="0" step="0.01" placeholder="0" style="width:100px"></td>
+          <td><select id="nt-account">${state.accounts.map(a => `<option value="${a.id}">${esc(a.name)}</option>`).join("")}</select></td>
+          <td><input type="number" id="nt-day" min="1" max="31" placeholder="1" style="width:56px"></td>
+          <td><input type="month" id="nt-start" value="${now}"></td>
+          <td></td>
+          <td><button class="btn btn-ghost btn-small" id="nt-add">Agregar</button></td>
+        </tr>
+      </tbody>
+    </table></div>
+
+    <div class="section-title">Cuentas</div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Nombre</th><th>Tipo</th><th>Saldo (MXN)</th><th>Activo</th><th></th></tr></thead>
+      <tbody>
+        ${state.accounts.map(a => `<tr>
+          <td><input type="text" value="${esc(a.name)}" data-acct-field="name" data-aid="${a.id}" style="width:140px"></td>
+          <td><select data-acct-field="type" data-aid="${a.id}">${Object.entries(ACCT_TYPES).map(([k, l]) => `<option value="${k}"${a.type === k ? " selected" : ""}>${l}</option>`).join("")}</select></td>
+          <td><input type="number" step="0.01" value="${a.balance}" data-acct-field="balance" data-aid="${a.id}" style="width:130px"></td>
+          <td><input type="checkbox" ${a.active !== false ? "checked" : ""} data-acct-field="active" data-aid="${a.id}"></td>
+          <td><button class="btn btn-danger btn-small" data-del-acct="${a.id}">Quitar</button></td>
+        </tr>`).join("")}
+        <tr>
+          <td><input type="text" id="na-name" placeholder="+ nueva cuenta" style="width:140px"></td>
+          <td><select id="na-type">${Object.entries(ACCT_TYPES).map(([k, l]) => `<option value="${k}">${l}</option>`).join("")}</select></td>
+          <td><input type="number" id="na-balance" step="0.01" placeholder="0" style="width:130px"></td>
+          <td></td>
+          <td><button class="btn btn-ghost btn-small" id="na-add">Agregar</button></td>
+        </tr>
+      </tbody>
+    </table></div>
+  `;
+
+  document.getElementById("exp-prev").onclick = () => { ui.expMonth = shiftPeriod(m, -1); render(); };
+  document.getElementById("exp-next").onclick = () => { ui.expMonth = shiftPeriod(m, 1); render(); };
+  document.getElementById("exp-today")?.addEventListener("click", () => { ui.expMonth = now; render(); });
+
+  // Saldo base de la tarjeta (ajuste manual)
+  view.querySelectorAll("[data-acct-balance]").forEach(el => {
+    el.onchange = () => {
+      const a = acctById(el.dataset.acctBalance);
+      if (!a) return;
+      a.balance = parseFloat(el.value) || 0;
+      save(); render();
+    };
+  });
+
+  // Clic en estatus: materializa virtuales, alterna reales
+  view.querySelectorAll("[data-exp]").forEach(el => {
+    el.onclick = () => {
+      const key = el.dataset.exp;
+      if (key.startsWith("V:")) {
+        const [tid, period] = key.slice(2).split("|");
+        const t = state.expenseTemplates.find(x => x.id === tid);
+        if (!t) return;
+        const rec = {
+          id: uid(), templateId: t.id, kind: "fijo",
+          concept: t.name, category: t.category, amount: t.amount,
+          period, status: "pagado", paidDate: new Date().toISOString().slice(0, 10),
+          accountId: t.accountId, notes: "", createdAt: Date.now(),
+        };
+        addExpenseContribution(rec);
+        state.expenses.push(rec);
+      } else {
+        const e = state.expenses.find(x => x.id === key);
+        if (e) setExpensePaid(e, e.status !== "pagado");
+      }
+      save(); render();
+    };
+  });
+
+  view.querySelectorAll("[data-exp-edit]").forEach(el => {
+    el.onclick = () => {
+      const e = state.expenses.find(x => x.id === el.dataset.expEdit);
+      if (e) openExpenseModal(e);
+    };
+  });
+  view.querySelectorAll("[data-exp-del]").forEach(el => {
+    el.onclick = () => {
+      const e = state.expenses.find(x => x.id === el.dataset.expDel);
+      if (!e || !confirm(`¿Eliminar el gasto "${e.concept}"?`)) return;
+      removeExpenseContribution(e);
+      state.expenses = state.expenses.filter(x => x.id !== e.id);
+      save(); render();
+    };
+  });
+
+  // Alta de gasto eventual
+  document.getElementById("exp-event-form").onsubmit = e => {
+    e.preventDefault();
+    const rec = {
+      id: uid(), templateId: null, kind: "eventual",
+      concept: document.getElementById("ev-concept").value.trim() || "Gasto",
+      category: document.getElementById("ev-category").value,
+      amount: parseFloat(document.getElementById("ev-amount").value) || 0,
+      period: document.getElementById("ev-period").value || m,
+      status: document.getElementById("ev-status").value,
+      paidDate: "", accountId: document.getElementById("ev-account").value,
+      notes: "", createdAt: Date.now(),
+    };
+    if (rec.status === "pagado") {
+      rec.paidDate = new Date().toISOString().slice(0, 10);
+      addExpenseContribution(rec);
+    }
+    state.expenses.push(rec);
+    save(); render();
+  };
+
+  // Edición inline de la plantilla fija
+  view.querySelectorAll("[data-tpl-field]").forEach(el => {
+    el.onchange = () => {
+      const t = state.expenseTemplates.find(x => x.id === el.dataset.tid);
+      if (!t) return;
+      const f = el.dataset.tplField;
+      if (f === "active") t.active = el.checked;
+      else if (f === "amount") t.amount = parseFloat(el.value) || 0;
+      else if (f === "payDay") t.payDay = parseInt(el.value, 10) || null;
+      else t[f] = el.value;
+      save(); render();
+    };
+  });
+  document.getElementById("nt-add").onclick = () => {
+    const name = document.getElementById("nt-name").value.trim();
+    if (!name) { document.getElementById("nt-name").focus(); return; }
+    state.expenseTemplates.push({
+      id: uid(), name,
+      category: document.getElementById("nt-category").value,
+      amount: parseFloat(document.getElementById("nt-amount").value) || 0,
+      payDay: parseInt(document.getElementById("nt-day").value, 10) || null,
+      accountId: document.getElementById("nt-account").value,
+      startPeriod: document.getElementById("nt-start").value || now,
+      active: true,
+    });
+    save(); render();
+  };
+  view.querySelectorAll("[data-del-tpl]").forEach(el => {
+    el.onclick = () => {
+      const t = state.expenseTemplates.find(x => x.id === el.dataset.delTpl);
+      if (!t) return;
+      const n = state.expenses.filter(e => e.templateId === t.id).length;
+      if (!confirm(`¿Quitar "${t.name}"${n ? ` y sus ${n} registro(s)` : ""}?`)) return;
+      state.expenses = state.expenses.filter(e => e.templateId !== t.id);
+      state.expenseTemplates = state.expenseTemplates.filter(x => x.id !== t.id);
+      save(); render();
+    };
+  });
+
+  // Cuentas: edición inline + alta
+  view.querySelectorAll("[data-acct-field]").forEach(el => {
+    el.onchange = () => {
+      const a = acctById(el.dataset.aid);
+      if (!a) return;
+      const f = el.dataset.acctField;
+      if (f === "active") a.active = el.checked;
+      else if (f === "balance") a.balance = parseFloat(el.value) || 0;
+      else a[f] = el.value;
+      save(); render();
+    };
+  });
+  document.getElementById("na-add").onclick = () => {
+    const name = document.getElementById("na-name").value.trim();
+    if (!name) { document.getElementById("na-name").focus(); return; }
+    state.accounts.push({
+      id: uid(), name,
+      type: document.getElementById("na-type").value,
+      balance: parseFloat(document.getElementById("na-balance").value) || 0,
+      active: true,
+    });
+    save(); render();
+  };
+  view.querySelectorAll("[data-del-acct]").forEach(el => {
+    el.onclick = () => {
+      const a = acctById(el.dataset.delAcct);
+      if (!a) return;
+      const used = state.expenses.some(e => e.accountId === a.id) || state.expenseTemplates.some(t => t.accountId === a.id);
+      if (!confirm(`¿Quitar la cuenta "${a.name}"${used ? " (hay gastos que la usan)" : ""}?`)) return;
+      state.accounts = state.accounts.filter(x => x.id !== a.id);
+      save(); render();
+    };
+  });
+}
+
+/* ---------- Modal de gasto ---------- */
+
+const eBackdrop = document.getElementById("expense-modal-backdrop");
+const eForm = document.getElementById("expense-form");
+
+function openExpenseModal(e) {
+  document.getElementById("em-title").textContent = "Editar gasto";
+  document.getElementById("em-id").value = e.id;
+  document.getElementById("em-concept").value = e.concept || "";
+  document.getElementById("em-category").innerHTML = EXP_CATS
+    .map(c => `<option${c === e.category ? " selected" : ""}>${c}</option>`).join("");
+  document.getElementById("em-amount").value = e.amount ?? "";
+  document.getElementById("em-period").value = e.period || currentPeriod();
+  document.getElementById("em-account").innerHTML = state.accounts
+    .map(a => `<option value="${a.id}"${a.id === e.accountId ? " selected" : ""}>${esc(a.name)}</option>`).join("");
+  document.getElementById("em-status").value = e.status || "pendiente";
+  document.getElementById("em-paiddate").value = e.paidDate || "";
+  document.getElementById("em-kind").textContent = e.kind === "eventual" ? "eventual" : "fijo";
+  document.getElementById("btn-delete-expense").hidden = false;
+  toggleExpensePaidRow();
+  eBackdrop.hidden = false;
+}
+
+function closeExpenseModal() { eBackdrop.hidden = true; }
+
+function toggleExpensePaidRow() {
+  document.getElementById("em-row-paid").hidden = document.getElementById("em-status").value !== "pagado";
+}
+
+eForm.onsubmit = ev => {
+  ev.preventDefault();
+  const id = document.getElementById("em-id").value;
+  const old = state.expenses.find(x => x.id === id);
+  if (old) removeExpenseContribution(old);
+  const isPaid = document.getElementById("em-status").value === "pagado";
+  const period = document.getElementById("em-period").value;
+  const data = {
+    concept: document.getElementById("em-concept").value.trim() || "Gasto",
+    category: document.getElementById("em-category").value,
+    amount: parseFloat(document.getElementById("em-amount").value) || 0,
+    period,
+    status: isPaid ? "pagado" : "pendiente",
+    paidDate: isPaid ? (document.getElementById("em-paiddate").value || new Date().toISOString().slice(0, 10)) : "",
+    accountId: document.getElementById("em-account").value,
+  };
+  if (old) Object.assign(old, data);
+  else state.expenses.push({
+    id: uid(), templateId: null, kind: "eventual",
+    notes: "", createdAt: Date.now(), ...data,
+  });
+  const rec = old || state.expenses[state.expenses.length - 1];
+  addExpenseContribution(rec);
+  save(); closeExpenseModal(); render();
+};
+
+document.getElementById("btn-delete-expense").onclick = () => {
+  const id = document.getElementById("em-id").value;
+  const e = state.expenses.find(x => x.id === id);
+  if (!e || !confirm(`¿Eliminar el gasto "${e.concept}"?`)) return;
+  removeExpenseContribution(e);
+  state.expenses = state.expenses.filter(x => x.id !== id);
+  save(); closeExpenseModal(); render();
+};
+
+document.getElementById("em-cancel").onclick = closeExpenseModal;
+document.getElementById("em-close").onclick = closeExpenseModal;
+eBackdrop.onclick = ev => { if (ev.target === eBackdrop) closeExpenseModal(); };
+document.getElementById("em-status").onchange = toggleExpensePaidRow;
+
 /* ---------- Modal de pago ---------- */
 
 const backdrop = document.getElementById("modal-backdrop");
@@ -751,7 +1222,7 @@ document.getElementById("btn-delete-service").onclick = () => {
 document.getElementById("btn-cancel").onclick = closeModal;
 document.getElementById("modal-close").onclick = closeModal;
 backdrop.onclick = e => { if (e.target === backdrop) closeModal(); };
-document.addEventListener("keydown", e => { if (e.key === "Escape") { closeModal(); closeClientModal(); } });
+document.addEventListener("keydown", e => { if (e.key === "Escape") { closeModal(); closeClientModal(); closeExpenseModal(); } });
 
 /* ---------- Modal: alta rápida de cliente ---------- */
 
@@ -873,6 +1344,7 @@ document.getElementById("import-file").onchange = e => {
       if (!confirm("Esto reemplazará todos los datos actuales. ¿Continuar?")) return;
       if (!Array.isArray(s.charges)) s = migrateV1(s);
       if (!Array.isArray(s.services)) s.services = [];
+      ensureFinance(s);
       state = s;
       save(); render();
     } catch (err) {
@@ -944,6 +1416,7 @@ async function bootSync() {
   try {
     let remote = await remoteLoad();
     if (remote && Array.isArray(remote.payments)) remote = migrateV1(remote);
+    if (remote) ensureFinance(remote);
     if (!remote) {
       await remoteSave(state);
     } else if ((remote.savedAt || 0) >= (state.savedAt || 0)) {

@@ -30,6 +30,7 @@
 
   <nav class="tabs">
     <button class="tab active" data-tab="mensualidades">Mensualidades</button>
+    <button class="tab" data-tab="gastos">Gastos</button>
     <button class="tab" data-tab="clientes">Clientes</button>
   </nav>
 
@@ -104,6 +105,58 @@
           <button type="button" id="btn-delete-service" class="btn btn-danger" hidden>Eliminar servicio</button>
           <span class="spacer"></span>
           <button type="button" id="btn-cancel" class="btn btn-ghost">Cancelar</button>
+          <button type="submit" class="btn btn-primary">Guardar</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: editar gasto -->
+  <div id="expense-modal-backdrop" class="modal-backdrop" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="em-title">Editar gasto</h3>
+        <button id="em-close" class="btn-icon" aria-label="Cerrar">&times;</button>
+      </div>
+      <form id="expense-form" class="form">
+        <input type="hidden" id="em-id">
+        <div class="form-row form-row-2">
+          <label>Concepto
+            <input type="text" id="em-concept" required>
+          </label>
+          <label>Categoría
+            <select id="em-category"></select>
+          </label>
+        </div>
+        <div class="form-row form-row-2">
+          <label>Monto (MXN)
+            <input type="number" id="em-amount" min="0" step="0.01" required>
+          </label>
+          <label>Mes
+            <input type="month" id="em-period" required>
+          </label>
+        </div>
+        <div class="form-row form-row-2">
+          <label>Cuenta
+            <select id="em-account"></select>
+          </label>
+          <label>Estatus
+            <select id="em-status">
+              <option value="pendiente">Pendiente</option>
+              <option value="pagado">Pagado</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-row" id="em-row-paid">
+          <label>Fecha de pago
+            <input type="date" id="em-paiddate">
+          </label>
+        </div>
+        <div class="form-actions">
+          <button type="button" id="btn-delete-expense" class="btn btn-danger" hidden>Eliminar</button>
+          <span class="muted" id="em-kind" style="font-size:12px"></span>
+          <span class="spacer"></span>
+          <button type="button" id="em-cancel" class="btn btn-ghost">Cancelar</button>
           <button type="submit" class="btn btn-primary">Guardar</button>
         </div>
       </form>
