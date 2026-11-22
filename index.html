@@ -31,6 +31,7 @@
   <nav class="tabs">
     <button class="tab active" data-tab="mensualidades">Mensualidades</button>
     <button class="tab" data-tab="gastos">Gastos</button>
+    <button class="tab" data-tab="graficas">Gráficas</button>
     <button class="tab" data-tab="clientes">Clientes</button>
   </nav>
 
@@ -81,13 +82,20 @@
             </select>
           </label>
         </div>
-        <div class="form-row form-row-2" id="row-paid">
-          <label>Fecha de pago
-            <input type="date" id="f-paiddate">
-          </label>
-          <label>Cobrado en (mes) — si fue anticipo
-            <input type="month" id="f-paidin">
-          </label>
+        <div id="row-paid">
+          <div class="form-row form-row-2">
+            <label>Fecha de pago
+              <input type="date" id="f-paiddate">
+            </label>
+            <label>Cobrado en (mes) — si fue anticipo
+              <input type="month" id="f-paidin">
+            </label>
+          </div>
+          <div class="form-row">
+            <label>Cuenta que recibió el pago (opcional)
+              <select id="f-account"><option value="">— ninguna —</option></select>
+            </label>
+          </div>
         </div>
         <div class="form-row">
           <label>Concepto / notas
@@ -145,6 +153,14 @@
               <option value="pendiente">Pendiente</option>
               <option value="pagado">Pagado</option>
             </select>
+          </label>
+        </div>
+        <div class="form-row form-row-2">
+          <label>Fondo (cobros de cliente)
+            <select id="em-fundclient"><option value="">— pago con cuenta —</option></select>
+          </label>
+          <label>Monto cubierto por fondo (vacío = todo)
+            <input type="number" id="em-fundamount" min="0" step="0.01" placeholder="todo">
           </label>
         </div>
         <div class="form-row" id="em-row-paid">

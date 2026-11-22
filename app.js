@@ -58,19 +58,30 @@ function seedAccounts() {
   ];
 }
 
+const FREQ_LABEL = { 1: "Cada mes", 2: "Bimestral", 3: "Trimestral", 6: "Semestral", 12: "Anual" };
+
 function seedExpenseTemplates() {
-  const t = (name, category, accountId) => ({
+  // freq: cada cuántos meses se genera · domiciliado: se marca pagado solo al llegar su mes
+  // coverClientId/coverAmount: porción de cada ocurrencia que cubren los cobros de ese cliente
+  // variants: sub-elementos con monto propio (Apps, líneas de celular, gasolineras/vehículos)
+  const v = label => ({ id: uid(), label, amount: 0 });
+  const t = (name, category, accountId, extra = {}) => ({
     id: uid(), name, category, amount: 0, payDay: null, accountId,
-    startPeriod: currentPeriod(), active: true,
+    freq: 1, domiciliado: false, coverClientId: null, coverAmount: 0,
+    variants: null, backfill: false, startPeriod: currentPeriod(), active: true, ...extra,
   });
   return [
-    t("Renta",      "Vivienda",        "a-tdd"),
-    t("Luz",        "Servicios",       "a-tdd"),
-    t("Internet",   "Servicios",       "a-tdc"),
-    t("Comida",     "Comida",          "a-tdd"),
-    t("Gasolina",   "Transporte",      "a-tdd"),
-    t("Celular",    "Comunicaciones",  "a-tdc"),
-    t("Apps",       "Suscripciones",   "a-tdc"),
+    t("Renta",      "Vivienda",       "a-tdd", { coverClientId: "c-clc", backfill: true }),
+    t("Luz",        "Servicios",      "a-tdd", { freq: 2, domiciliado: true, coverClientId: "c-clc", backfill: true }),
+    t("Internet",   "Servicios",      "a-tdc", { domiciliado: true, coverClientId: "c-clc", backfill: true }),
+    t("Comida",     "Comida",         "a-tdc", { backfill: true }),
+    t("Gasolina",   "Transporte",     "a-tdd", { variants: [v("Royal Enfield"), v("Carabela")], backfill: true }),
+    t("Celular",    "Comunicaciones", "a-tdc", { domiciliado: true, variants: [v("Plan …855"), v("Recarga …082")], backfill: true }),
+    t("Apps",       "Suscripciones",  "a-tdc", { variants: [v("IA"), v("Firebase"), v("Google"), v("Facebook")], backfill: true }),
+    t("Medicinas",  "Salud",          "a-tdc", { backfill: true }),
+    t("Servicios Shoppers",  "Servicios", "a-tdd"),
+    t("Operación Shoppers",  "Servicios", "a-tdc"),
+    t("Edición de videos",  "Servicios", "a-tdd"),
   ];
 }
 
@@ -83,7 +94,93 @@ function ensureFinance(s) {
     if (!ACCT_TYPES[a.type]) a.type = "efectivo";
     if (typeof a.balance !== "number") a.balance = 0;
   });
+  migrateFinanceV2(s);
+  // Los gastos "de siempre" sí generan historial de meses anteriores
+  const CORE_BACKFILL = ["Renta", "Luz", "Internet", "Comida", "Gasolina", "Celular", "Apps", "Medicinas"];
+  s.expenseTemplates.forEach(t => {
+    if (CORE_BACKFILL.includes(t.name) && t.backfill === undefined) t.backfill = true;
+  });
   return s;
+}
+
+// Una sola vez: campos nuevos de plantilla (frecuencia, domiciliado, fondo CLC)
+// y la plantilla "Medicinas". No pisa montos ni cuentas ya editados por el usuario
+// salvo las asignaciones pedidas explícitamente.
+function migrateFinanceV2(s) {
+  if ((s.financeV2 || 0) >= 6) return;
+  s.financeV2 = 6;
+  const byName = n => s.expenseTemplates.find(t => t.name === n);
+  const hasCLC = (s.clients || []).some(c => c.id === "c-clc");
+  const def = {
+    Renta:     { accountId: "a-tdd", coverClientId: hasCLC ? "c-clc" : null },
+    Luz:       { freq: 2, domiciliado: true, coverClientId: hasCLC ? "c-clc" : null },
+    Internet:  { domiciliado: true, coverClientId: hasCLC ? "c-clc" : null },
+    Comida:    { accountId: "a-tdc" },
+    Celular:   { domiciliado: true },
+    Apps:      { accountId: "a-tdc" },
+  };
+  // Variantes para plantillas que las tienen definidas (Apps, Celular, Gasolina)
+  const VARIANTS_DEF = {
+    Apps:      ["IA", "Firebase", "Google", "Facebook"],
+    Celular:   ["Plan …855", "Recarga …082"],
+    Gasolina:  ["Royal Enfield", "Carabela"],
+    Gas:       ["Royal Enfield", "Carabela"],
+  };
+  for (const t of s.expenseTemplates) {
+    if (!t.freq) t.freq = 1;
+    if (typeof t.domiciliado !== "boolean") t.domiciliado = false;
+    if (t.coverClientId === undefined) t.coverClientId = null;
+    if (typeof t.coverAmount !== "number") t.coverAmount = 0;
+    if (!Array.isArray(t.variants)) t.variants = null;
+    const d = def[t.name];
+    if (d) Object.assign(t, d);
+    const vnames = VARIANTS_DEF[t.name];
+    if (vnames && !t.variants?.length) {
+      // Conserva el monto previo en la primera variante para no perderlo
+      t.variants = vnames.map((label, i) => ({
+        id: uid(), label, amount: i === 0 ? (t.amount || 0) : 0,
+      }));
+      t.amount = 0;
+    }
+  }
+  if (!byName("Medicinas")) {
+    s.expenseTemplates.push({
+      id: uid(), name: "Medicinas", category: "Salud", amount: 0, payDay: null,
+      accountId: "a-tdc", freq: 1, domiciliado: false, coverClientId: null,
+      coverAmount: 0, startPeriod: currentPeriod(), active: true,
+    });
+  }
+  // Gastos fijos pedidos por el usuario:
+  // Servicios Shoppers se paga por transferencia (TDD), Operación Shoppers con TDC
+  const shoppersDef = {
+    "Servicios Shoppers": "a-tdd",
+    "Operación Shoppers": "a-tdc",
+    "Edición de videos": "a-tdd",
+  };
+  for (const [name, acc] of Object.entries(shoppersDef)) {
+    const t = byName(name);
+    if (!t) {
+      s.expenseTemplates.push({
+        id: uid(), name, category: "Servicios", amount: 0, payDay: null,
+        accountId: acc, freq: 1, domiciliado: false, coverClientId: null,
+        coverAmount: 0, variants: null, startPeriod: currentPeriod(), active: true,
+      });
+    } else {
+      t.accountId = acc;
+    }
+  }
+  // Registros de gasto creados antes de las variantes: se reasignan a la
+  // primera variante de su plantilla (mismo monto/estatus, no mueve saldos).
+  for (const t of s.expenseTemplates) {
+    if (!t.variants?.length) continue;
+    const first = t.variants[0];
+    for (const e of s.expenses) {
+      if (e.templateId === t.id && !e.variantId) {
+        e.variantId = first.id;
+        e.concept = `${t.name} · ${first.label}`;
+      }
+    }
+  }
 }
 
 // Migra datos del modelo v1 (iguala única por cliente + payments)
@@ -148,6 +245,7 @@ let ui = {
   sort: null,     // name-asc | name-desc | paid | pend | null
   selMonth: null, // mes elegido para las tarjetas cuando cardRange = 1
   expMonth: currentPeriod(), // mes visible en la pestaña Gastos
+  gRange: 6,                 // meses visibles en Gráficas
 };
 
 /* ---------- Helpers ---------- */
@@ -238,25 +336,71 @@ function virtualPendings(toPeriod = currentPeriod()) {
 /* ---------- Gastos: cuentas, plantilla fija y eventuales ---------- */
 
 const acctById = id => state.accounts.find(a => a.id === id);
-const expenseFor = (templateId, period) =>
-  state.expenses.find(e => e.templateId === templateId && e.period === period);
+// variantId: null/undefined = gasto sin variantes
+const expenseFor = (templateId, period, variantId = null) =>
+  state.expenses.find(e => e.templateId === templateId && e.period === period
+    && (e.variantId || null) === variantId);
 
-// Efecto de un gasto PAGADO sobre el saldo de su cuenta:
-// débito/efectivo -> resta; crédito (TDC) -> suma al adeudo.
-function expenseAccountDelta(e) {
-  const a = acctById(e.accountId);
-  if (!a || e.status !== "pagado") return 0;
-  return a.type === "credito" ? e.amount : -e.amount;
+// Meses transcurridos entre dos periodos 'YYYY-MM'
+function monthsBetween(a, b) {
+  const [y1, m1] = a.split("-").map(Number);
+  const [y2, m2] = b.split("-").map(Number);
+  return (y2 - y1) * 12 + (m2 - m1);
 }
 
+// Porción del gasto cubierta por cobros de un cliente (fondo).
+// coverAmount 0/vacío con coverClientId = cobertura total.
+function expenseFundedPart(e) {
+  if (!e.coverClientId) return 0;
+  return e.coverAmount > 0 ? Math.min(e.coverAmount, e.amount) : e.amount;
+}
+
+// Saldo del fondo de un cliente: todo lo cobrado (pagado) menos lo ya consumido por gastos cubiertos
+function clientFundBalance(clientId) {
+  const cobrado = state.charges
+    .filter(p => p.clientId === clientId && p.status === "pagado" && !p.historico)
+    .reduce((s, p) => s + p.amount, 0);
+  const usado = state.expenses
+    .filter(e => e.status === "pagado" && e.coverClientId === clientId)
+    .reduce((s, e) => s + expenseFundedPart(e), 0);
+  return cobrado - usado;
+}
+
+// Efecto de un gasto PAGADO: la parte cubierta sale del fondo del cliente;
+// el resto mueve la cuenta (débito/efectivo resta; crédito/TDC suma al adeudo).
+// Registros marcados "historico" son gastos pasados ya reflejados en el saldo:
+// se ven como pagados pero no vuelven a mover las cuentas.
 function addExpenseContribution(e) {
+  if (e.historico || e.status !== "pagado") return;
+  const covered = expenseFundedPart(e);
+  const rest = e.amount - covered;
   const a = acctById(e.accountId);
-  if (a) a.balance += expenseAccountDelta(e);
+  if (rest && a) a.balance += a.type === "credito" ? rest : -rest;
 }
 
 function removeExpenseContribution(e) {
+  if (e.historico || e.status !== "pagado") return;
+  const covered = expenseFundedPart(e);
+  const rest = e.amount - covered;
   const a = acctById(e.accountId);
-  if (a && e.status === "pagado") a.balance -= a.type === "credito" ? e.amount : -e.amount;
+  if (rest && a) a.balance -= a.type === "credito" ? rest : -rest;
+}
+
+/* Cobros: si un pago está marcado "pagado" y tiene accountId, el dinero entra
+   a esa cuenta (efectivo/débito suma; crédito/TDC baja el adeudo). */
+function addChargeContribution(p) {
+  const a = acctById(p.accountId);
+  if (a && p.status === "pagado") a.balance += a.type === "credito" ? -p.amount : p.amount;
+}
+
+function removeChargeContribution(p) {
+  const a = acctById(p.accountId);
+  if (a && p.status === "pagado") a.balance -= a.type === "credito" ? -p.amount : p.amount;
+}
+
+// Snapshot de cobertura de una plantilla sobre un registro de gasto
+function coverSnapshot(t) {
+  return { coverClientId: t.coverClientId || null, coverAmount: t.coverAmount || 0 };
 }
 
 // Marca un gasto pagado/pendiente materializando el registro si era virtual
@@ -266,9 +410,11 @@ function setExpensePaid(e, paid, today = new Date().toISOString().slice(0, 10)) 
     if (!t) return;
     const rec = {
       id: uid(), templateId: t.id, kind: "fijo",
-      concept: t.name, category: t.category, amount: t.amount,
+      concept: e.concept, category: t.category, amount: e.amount,
       period: e.period, status: paid ? "pagado" : "pendiente",
       paidDate: paid ? today : "", accountId: t.accountId,
+      variantId: e.variantId || null,
+      ...coverSnapshot(t),
       notes: "", createdAt: Date.now(),
     };
     if (paid) addExpenseContribution(rec);
@@ -280,15 +426,140 @@ function setExpensePaid(e, paid, today = new Date().toISOString().slice(0, 10)) 
   else { removeExpenseContribution(e); e.status = "pendiente"; e.paidDate = ""; }
 }
 
-// Gastos fijos que "deberían" existir en `period` pero aún no se registran
+// Gastos fijos que "deberían" existir en `period` según su frecuencia, sin registro aún.
+// Una plantilla con variantes genera un pendiente por variante.
 function virtualExpensePendings(period) {
   return state.expenseTemplates
-    .filter(t => t.active && period >= t.startPeriod && !expenseFor(t.id, period))
-    .map(t => ({
-      id: null, virtual: true, templateId: t.id, kind: "fijo",
-      concept: t.name, category: t.category, amount: t.amount,
-      period, status: "pendiente", paidDate: "", accountId: t.accountId, notes: "",
-    }));
+    .filter(t => t.active && period >= t.startPeriod
+      && monthsBetween(t.startPeriod, period) % (t.freq || 1) === 0)
+    .flatMap(t => {
+      // Registro "legacy" sin variante (anterior a las variantes): cubre el mes completo
+      if (t.variants?.length && expenseFor(t.id, period, null)) return [];
+      const vars = t.variants?.length ? t.variants : [null];
+      return vars
+        .filter(v => !expenseFor(t.id, period, v?.id || null))
+        .map(v => ({
+          id: null, virtual: true, templateId: t.id, kind: "fijo",
+          variantId: v?.id || null,
+          concept: v ? `${t.name} · ${v.label}` : t.name,
+          category: t.category, amount: v ? (v.amount || 0) : t.amount,
+          period, status: "pendiente", paidDate: "", accountId: t.accountId,
+          coverClientId: t.coverClientId || null, coverAmount: t.coverAmount || 0,
+          notes: "",
+        }));
+    });
+}
+
+// Puebla los meses anteriores al actual con los gastos fijos de la plantilla
+// (según frecuencia; Luz bimestral solo cae en sus meses). Son registros
+// "historico": pagados para las gráficas pero sin mover saldos ni fondos.
+function backfillExpenseHistory(now = currentPeriod()) {
+  const from = shiftPeriod(now, -5);   // jun–oct cuando el mes actual es nov
+  const to = shiftPeriod(now, -1);
+  if (from >= to) return false;
+  let changed = false;
+  for (const t of state.expenseTemplates) {
+    if (!t.active || t.backfill !== true) continue;
+    const vars = t.variants?.length ? t.variants : [null];
+    for (const period of eachPeriod(from, to)) {
+      if (monthsBetween(t.startPeriod, period) % (t.freq || 1) !== 0) continue;
+      for (const v of vars) {
+        const vid = v?.id || null;
+        if (expenseFor(t.id, period, vid)) continue;
+        state.expenses.push({
+          id: uid(), templateId: t.id, kind: "fijo", variantId: vid,
+          concept: v ? `${t.name} · ${v.label}` : t.name,
+          category: t.category, amount: v ? (v.amount || 0) : (t.amount || 0),
+          period, status: "pagado",
+          paidDate: `${period}-${String(Math.min(t.payDay || 15, 28)).padStart(2, "0")}`,
+          accountId: t.accountId, coverClientId: null, coverAmount: 0,
+          historico: true, notes: "", createdAt: Date.now(),
+        });
+        changed = true;
+      }
+    }
+  }
+  if (changed) save();
+  return changed;
+}
+
+// Mensualidades de meses anteriores: cobros "historico" pagados para las
+// gráficas. accountId null → no mueven cuentas; historico → no inflan fondos.
+function backfillIncomeHistory(now = currentPeriod()) {
+  const from = shiftPeriod(now, -5);
+  const to = shiftPeriod(now, -1);
+  if (from >= to) return false;
+  let changed = false;
+  for (const sv of state.services) {
+    if (!sv.active || !clientById(sv.clientId)?.active) continue;
+    for (const period of eachPeriod(from, to)) {
+      if (mensualidadFor(sv.id, period)) continue;
+      const amount = expectedAmount(sv, period);
+      if (amount <= 0) continue;
+      state.charges.push({
+        id: uid(), clientId: sv.clientId, serviceId: sv.id, kind: "mensualidad",
+        period, concept: `${sv.name} ${periodLabel(period)}`,
+        amount, status: "pagado",
+        paidDate: `${period}-${String(Math.min(sv.payDay || 10, 28)).padStart(2, "0")}`,
+        paidIn: null, accountId: null, historico: true, notes: "", createdAt: Date.now(),
+      });
+      changed = true;
+    }
+  }
+  if (changed) save();
+  return changed;
+}
+
+// Registros fijos que quedaron en $0 (placeholders) adoptan el monto actual
+// de su plantilla/variante y reajustan el saldo de la cuenta.
+function syncZeroAmounts() {
+  let changed = false;
+  for (const e of state.expenses) {
+    if (e.kind !== "fijo" || !e.templateId || e.amount !== 0) continue;
+    const t = state.expenseTemplates.find(x => x.id === e.templateId);
+    if (!t) continue;
+    const v = e.variantId ? t.variants?.find(x => x.id === e.variantId) : null;
+    const expected = v ? (v.amount || 0) : (t.amount || 0);
+    if (!expected) continue;
+    removeExpenseContribution(e);
+    e.amount = expected;
+    addExpenseContribution(e);
+    changed = true;
+  }
+  if (changed) save();
+}
+
+// Los gastos "domiciliados" se pagan solos: materializa como pagados los
+// periodos ya vencidos/vigentes que aún no tienen registro.
+function settleDomiciliados(now = currentPeriod()) {
+  let changed = false;
+  const today = new Date().toISOString().slice(0, 10);
+  for (const t of state.expenseTemplates) {
+    if (!t.active || !t.domiciliado) continue;
+    const vars = t.variants?.length ? t.variants : [null];
+    for (const period of eachPeriod(t.startPeriod, now)) {
+      if (monthsBetween(t.startPeriod, period) % (t.freq || 1) !== 0) continue;
+      if (t.variants?.length && expenseFor(t.id, period, null)) continue;
+      for (const v of vars) {
+        const vid = v?.id || null;
+        if (expenseFor(t.id, period, vid)) continue;
+        const rec = {
+          id: uid(), templateId: t.id, kind: "fijo",
+          concept: v ? `${t.name} · ${v.label}` : t.name,
+          category: t.category, amount: v ? (v.amount || 0) : t.amount,
+          period, status: "pagado",
+          paidDate: period === now ? today : `${period}-${String(Math.min(t.payDay || 28, 28)).padStart(2, "0")}`,
+          accountId: t.accountId, variantId: vid, ...coverSnapshot(t),
+          notes: "", createdAt: Date.now(),
+        };
+        addExpenseContribution(rec);
+        state.expenses.push(rec);
+        changed = true;
+      }
+    }
+  }
+  if (changed) save();
+  return changed;
 }
 
 /* ---------- Render raíz ---------- */
@@ -297,8 +568,11 @@ const view = document.getElementById("view");
 
 function render() {
   document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.tab === ui.tab));
+  backfillExpenseHistory();
+  backfillIncomeHistory();
   if (ui.tab === "clientes") renderClientes();
   else if (ui.tab === "gastos") renderGastos();
+  else if (ui.tab === "graficas") renderGraficas();
   else renderMensualidades();
 }
 
@@ -550,12 +824,15 @@ function cycleMensualidad(serviceId, period) {
 }
 
 function toggleStatus(p) {
-  p.status = p.status === "pagado" ? "pendiente" : "pagado";
   if (p.status === "pagado") {
-    p.paidDate = p.paidDate || new Date().toISOString().slice(0, 10);
-  } else {
+    removeChargeContribution(p);
+    p.status = "pendiente";
     p.paidDate = "";
     p.paidIn = null;
+  } else {
+    p.status = "pagado";
+    if (!p.paidDate) p.paidDate = new Date().toISOString().slice(0, 10);
+    addChargeContribution(p);
   }
 }
 
@@ -708,6 +985,7 @@ function renderClientes() {
       if (!sv) return;
       const n = state.charges.filter(p => p.serviceId === sv.id).length;
       if (!confirm(`¿Quitar "${sv.name}"${n ? ` y sus ${n} cobro(s)` : ""}?`)) return;
+      state.charges.filter(p => p.serviceId === sv.id).forEach(removeChargeContribution);
       state.services = state.services.filter(s => s.id !== sv.id);
       state.charges = state.charges.filter(p => p.serviceId !== sv.id);
       save(); render();
@@ -728,6 +1006,7 @@ function renderClientes() {
       if (!c) return;
       const n = state.charges.filter(p => p.clientId === c.id).length;
       if (!confirm(`¿Eliminar a ${c.name}, sus servicios y ${n} cobro(s)?`)) return;
+      state.charges.filter(p => p.clientId === c.id).forEach(removeChargeContribution);
       state.clients = state.clients.filter(x => x.id !== c.id);
       state.services = state.services.filter(s => s.clientId !== c.id);
       state.charges = state.charges.filter(p => p.clientId !== c.id);
@@ -745,12 +1024,17 @@ function acctCardClass(a) {
 
 function renderGastos() {
   const now = currentPeriod();
+  settleDomiciliados(now);
+  syncZeroAmounts();
   const m = /^\d{4}-\d{2}$/.test(ui.expMonth || "") ? ui.expMonth : now;
   ui.expMonth = m;
   const monthName = periodLabel(m);
 
   const accounts = state.accounts.filter(a => a.active !== false);
   const templates = state.expenseTemplates.filter(t => t.active !== false);
+  // Fondos: clientes usados como cobertura en la plantilla
+  const fundClients = [...new Set(templates.map(t => t.coverClientId).filter(Boolean))]
+    .map(clientById).filter(Boolean);
   const monthRecords = state.expenses.filter(e => e.period === m)
     .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
 
@@ -758,35 +1042,53 @@ function renderGastos() {
   const porPagar = monthRecords.filter(e => e.status !== "pagado").reduce((s, e) => s + e.amount, 0)
     + virtualExpensePendings(m).filter(v => v.period === m).reduce((s, v) => s + v.amount, 0);
 
-  // Filas del mes: plantilla fija (real o virtual) + eventuales del mes
-  const fixedRows = templates.map(t => {
-    if (m < t.startPeriod) return null;
-    const rec = expenseFor(t.id, m);
-    const e = rec || virtualExpensePendings(m).find(v => v.templateId === t.id);
-    if (!e) return null;
-    const st = effectiveStatus(e);
-    const a = acctById(e.accountId);
-    const pill = `<span class="pill ${st} clickable" data-exp="${e.virtual ? "V:" + t.id + "|" + m : e.id}">${STATUS_LABEL[st]}</span>`;
-    return `<tr>
-      <td><strong>${esc(e.concept)}</strong> <span class="muted" style="font-size:11px">· fijo</span></td>
-      <td class="muted">${esc(e.category || "—")}</td>
-      <td>${a ? esc(a.name) : '<span class="muted">—</span>'}</td>
-      <td class="num">${fmt(e.amount)}</td>
-      <td>${pill}</td>
-      <td style="white-space:nowrap">
-        ${rec ? `<button class="btn btn-ghost btn-small" data-exp-edit="${rec.id}">Editar</button>
-        <button class="btn btn-danger btn-small" data-exp-del="${rec.id}">Quitar</button>` : ""}
-      </td>
-    </tr>`;
+  // Etiqueta de origen del pago: fondo del cliente y/o cuenta
+  const sourceLabel = e => {
+    const covered = expenseFundedPart(e);
+    const rest = e.amount - covered;
+    const parts = [];
+    if (covered > 0) {
+      const cn = clientById(e.coverClientId)?.name || "cliente";
+      parts.push(rest > 0 ? `${cn} ${fmt(covered)}` : cn);
+    }
+    if (rest > 0) parts.push(acctById(e.accountId)?.name || "—");
+    return parts.join(" + ") || "—";
+  };
+
+  // Filas del mes: plantilla fija (real o virtual, una por variante) + eventuales del mes
+  const vMap = new Map(virtualExpensePendings(m).map(v => [`${v.templateId}|${v.variantId || ""}`, v]));
+  const fixedRows = templates.flatMap(t => {
+    const hasVars = t.variants?.length > 0;
+    const legacy = hasVars ? expenseFor(t.id, m, null) : null;
+    // Registro viejo sin variante: cubre el mes completo, no se generan variantes
+    const entries = legacy ? [{ vid: null, rec: legacy }]
+      : (hasVars ? t.variants.map(v => ({ vid: v.id })) : [{ vid: null }]);
+    return entries.map(({ vid, rec: pre }) => {
+      const rec = pre || expenseFor(t.id, m, vid);
+      const e = rec || vMap.get(`${t.id}|${vid || ""}`);
+      if (!e) return null;
+      const st = effectiveStatus(e);
+      const pill = `<span class="pill ${st} clickable" data-exp="${e.virtual ? `V:${t.id}|${m}|${vid || ""}` : e.id}">${STATUS_LABEL[st]}</span>`;
+      return `<tr>
+        <td><strong>${esc(e.concept)}</strong> <span class="muted" style="font-size:11px">· fijo${t.domiciliado ? " · domiciliado" : ""}</span></td>
+        <td class="muted">${esc(e.category || "—")}</td>
+        <td>${esc(sourceLabel(e))}</td>
+        <td class="num">${fmt(e.amount)}</td>
+        <td>${pill}</td>
+        <td style="white-space:nowrap">
+          ${rec ? `<button class="btn btn-ghost btn-small" data-exp-edit="${rec.id}">Editar</button>
+          <button class="btn btn-danger btn-small" data-exp-del="${rec.id}">Quitar</button>` : ""}
+        </td>
+      </tr>`;
+    });
   }).filter(Boolean).join("");
 
   const eventRows = monthRecords.filter(e => e.kind === "eventual").map(e => {
     const st = effectiveStatus(e);
-    const a = acctById(e.accountId);
     return `<tr>
       <td><strong>${esc(e.concept)}</strong> <span class="muted" style="font-size:11px">· eventual</span></td>
       <td class="muted">${esc(e.category || "—")}</td>
-      <td>${a ? esc(a.name) : '<span class="muted">—</span>'}</td>
+      <td>${esc(sourceLabel(e))}</td>
       <td class="num">${fmt(e.amount)}</td>
       <td><span class="pill ${st} clickable" data-exp="${e.id}">${STATUS_LABEL[st]}</span></td>
       <td style="white-space:nowrap">
@@ -812,11 +1114,19 @@ function renderGastos() {
         <div class="value"><input type="number" step="0.01" class="acct-input" data-acct-balance="${a.id}" value="${a.balance}"></div>
         <div class="hint">${a.type === "credito" ? "adeudo actual · edita el saldo base" : "saldo actual · edita el saldo base"}</div>
       </div>`).join("")}
+      ${fundClients.map(c => {
+        const bal = clientFundBalance(c.id);
+        return `<div class="card ${bal < 0 ? "red" : "green"}">
+          <div class="label">${esc(c.name)} · fondo de gastos</div>
+          <div class="value">${fmt(bal)}</div>
+          <div class="hint">cobrado − cubierto por gastos</div>
+        </div>`;
+      }).join("")}
       <div class="card green"><div class="label">Gastado · ${monthName}</div><div class="value">${fmt(gastado)}</div></div>
       <div class="card amber"><div class="label">Por pagar · ${monthName}</div><div class="value">${fmt(porPagar)}</div></div>
     </div>
 
-    <div class="section-title">Gastos de ${monthName}</div>
+    <div class="section-title">Movimientos de ${monthName} (fijos + únicos)</div>
     <div class="table-wrap"><table>
       <thead><tr><th>Gasto</th><th>Categoría</th><th>Cuenta</th><th class="num">Monto</th><th>Estatus</th><th></th></tr></thead>
       <tbody>
@@ -830,9 +1140,15 @@ function renderGastos() {
       </tr></tfoot>
     </table></div>
 
-    <div class="section-title">Gasto eventual</div>
+    <div class="section-title">Agregar gasto (elige partida fija o déjalo libre)</div>
     <form id="exp-event-form" class="toolbar" style="align-items:flex-end">
-      <label class="muted" style="font-size:12px">Concepto<br><input type="text" id="ev-concept" required placeholder="Ej. súper, farmacia, regalo…" style="width:220px"></label>
+      <label class="muted" style="font-size:12px">Partida<br><select id="ev-link" style="min-width:190px">
+        <option value="">— gasto libre —</option>
+        ${templates.flatMap(t => (t.variants?.length ? t.variants : [null])
+          .map(v => `<option value="${t.id}|${v?.id || ""}" data-cat="${esc(t.category)}" data-acc="${t.accountId}">${esc(v ? `${t.name} · ${v.label}` : t.name)}</option>`).join("")
+        ).join("")}
+      </select></label>
+      <label class="muted" style="font-size:12px">Concepto<br><input type="text" id="ev-concept" required placeholder="Ej. súper, farmacia, regalo…" style="width:200px"></label>
       <label class="muted" style="font-size:12px">Categoría<br><select id="ev-category">${EXP_CATS.map(c => `<option>${c}</option>`).join("")}</select></label>
       <label class="muted" style="font-size:12px">Monto<br><input type="number" id="ev-amount" min="0" step="0.01" required placeholder="0" style="width:110px"></label>
       <label class="muted" style="font-size:12px">Cuenta<br><select id="ev-account">${accounts.map(a => `<option value="${a.id}">${esc(a.name)}</option>`).join("")}</select></label>
@@ -841,27 +1157,45 @@ function renderGastos() {
       <button type="submit" class="btn btn-primary">Agregar</button>
     </form>
 
-    <div class="section-title">Gastos fijos (plantilla mensual)</div>
+    <div class="section-title">Gastos fijos — plantilla que se repite cada periodo</div>
     <div class="table-wrap"><table>
-      <thead><tr><th>Nombre</th><th>Categoría</th><th>Monto</th><th>Cuenta</th><th>Día</th><th>Desde</th><th>Activo</th><th></th></tr></thead>
+      <thead><tr><th>Nombre</th><th>Categoría</th><th>Monto</th><th>Cuenta</th><th>Frecuencia</th><th>Día</th><th>Dom.</th><th>Desde</th><th>Fondo</th><th>Cubierto</th><th>Activo</th><th></th></tr></thead>
       <tbody>
-        ${state.expenseTemplates.map(t => `<tr>
-          <td><input type="text" value="${esc(t.name)}" data-tpl-field="name" data-tid="${t.id}" style="width:160px"></td>
+        ${state.expenseTemplates.map(t => {
+          const hasVars = t.variants?.length > 0;
+          const varsSum = hasVars ? t.variants.reduce((s, v) => s + (v.amount || 0), 0) : 0;
+          const varRows = hasVars ? t.variants.map(v => `<tr class="variant-row">
+            <td></td>
+            <td style="padding-left:22px"><input type="text" value="${esc(v.label)}" data-tplv-field="label" data-tid="${t.id}" data-vid="${v.id}" placeholder="variante" style="width:150px"></td>
+            <td><input type="number" min="0" step="0.01" value="${v.amount || ""}" data-tplv-field="amount" data-tid="${t.id}" data-vid="${v.id}" style="width:90px"></td>
+            <td colspan="8"></td>
+            <td><button class="btn btn-danger btn-small" data-del-variant="${t.id}|${v.id}">Quitar</button></td>
+          </tr>`).join("") + `<tr><td colspan="12" style="padding:2px 12px">
+            <button class="btn btn-ghost btn-small" data-add-variant="${t.id}">+ variante</button>
+          </td></tr>` : "";
+          return `<tr>
+          <td><input type="text" value="${esc(t.name)}" data-tpl-field="name" data-tid="${t.id}" style="width:140px"></td>
           <td><select data-tpl-field="category" data-tid="${t.id}">${EXP_CATS.map(c => `<option${c === t.category ? " selected" : ""}>${c}</option>`).join("")}</select></td>
-          <td><input type="number" min="0" step="0.01" value="${t.amount}" data-tpl-field="amount" data-tid="${t.id}" style="width:100px"></td>
+          <td>${hasVars
+            ? `<input type="number" value="${varsSum}" disabled title="Suma de variantes" style="width:90px;background:transparent;border-color:transparent">`
+            : `<input type="number" min="0" step="0.01" value="${t.amount}" data-tpl-field="amount" data-tid="${t.id}" style="width:90px">`}</td>
           <td><select data-tpl-field="accountId" data-tid="${t.id}">${state.accounts.map(a => `<option value="${a.id}"${a.id === t.accountId ? " selected" : ""}>${esc(a.name)}</option>`).join("")}</select></td>
-          <td><input type="number" min="1" max="31" value="${t.payDay || ""}" data-tpl-field="payDay" data-tid="${t.id}" style="width:56px"></td>
+          <td><select data-tpl-field="freq" data-tid="${t.id}">${Object.entries(FREQ_LABEL).map(([k, l]) => `<option value="${k}"${(t.freq || 1) == k ? " selected" : ""}>${l}</option>`).join("")}</select></td>
+          <td><input type="number" min="1" max="31" value="${t.payDay || ""}" data-tpl-field="payDay" data-tid="${t.id}" style="width:52px"></td>
+          <td><input type="checkbox" ${t.domiciliado ? "checked" : ""} data-tpl-field="domiciliado" data-tid="${t.id}" title="Domiciliado: se marca pagado solo al llegar su periodo"></td>
           <td><input type="month" value="${t.startPeriod}" data-tpl-field="startPeriod" data-tid="${t.id}"></td>
+          <td><select data-tpl-field="coverClientId" data-tid="${t.id}" title="Cliente cuyos cobros pagados cubren este gasto"><option value="">—</option>${state.clients.map(c => `<option value="${c.id}"${t.coverClientId === c.id ? " selected" : ""}>${esc(c.name)}</option>`).join("")}</select></td>
+          <td><input type="number" min="0" step="0.01" value="${t.coverAmount || ""}" data-tpl-field="coverAmount" data-tid="${t.id}" style="width:90px" placeholder="todo" title="Monto cubierto por el fondo (vacío = todo el gasto)"></td>
           <td><input type="checkbox" ${t.active !== false ? "checked" : ""} data-tpl-field="active" data-tid="${t.id}"></td>
           <td><button class="btn btn-danger btn-small" data-del-tpl="${t.id}">Quitar</button></td>
-        </tr>`).join("")}
+        </tr>${varRows}`;
+        }).join("")}
         <tr>
-          <td><input type="text" id="nt-name" placeholder="+ nuevo gasto fijo (ej. Agua, Netflix…)" style="width:200px"></td>
+          <td><input type="text" id="nt-name" placeholder="+ nuevo gasto fijo (ej. Agua, Netflix…)" style="width:160px"></td>
           <td><select id="nt-category">${EXP_CATS.map(c => `<option>${c}</option>`).join("")}</select></td>
-          <td><input type="number" id="nt-amount" min="0" step="0.01" placeholder="0" style="width:100px"></td>
+          <td><input type="number" id="nt-amount" min="0" step="0.01" placeholder="0" style="width:90px"></td>
           <td><select id="nt-account">${state.accounts.map(a => `<option value="${a.id}">${esc(a.name)}</option>`).join("")}</select></td>
-          <td><input type="number" id="nt-day" min="1" max="31" placeholder="1" style="width:56px"></td>
-          <td><input type="month" id="nt-start" value="${now}"></td>
+          <td></td><td></td><td></td><td></td><td></td><td></td>
           <td></td>
           <td><button class="btn btn-ghost btn-small" id="nt-add">Agregar</button></td>
         </tr>
@@ -909,14 +1243,17 @@ function renderGastos() {
     el.onclick = () => {
       const key = el.dataset.exp;
       if (key.startsWith("V:")) {
-        const [tid, period] = key.slice(2).split("|");
+        const [tid, period, vid] = key.slice(2).split("|");
         const t = state.expenseTemplates.find(x => x.id === tid);
         if (!t) return;
+        const v = vid ? t.variants?.find(x => x.id === vid) : null;
         const rec = {
           id: uid(), templateId: t.id, kind: "fijo",
-          concept: t.name, category: t.category, amount: t.amount,
+          concept: v ? `${t.name} · ${v.label}` : t.name,
+          category: t.category, amount: v ? (v.amount || 0) : t.amount,
           period, status: "pagado", paidDate: new Date().toISOString().slice(0, 10),
-          accountId: t.accountId, notes: "", createdAt: Date.now(),
+          accountId: t.accountId, variantId: vid || null, ...coverSnapshot(t),
+          notes: "", createdAt: Date.now(),
         };
         addExpenseContribution(rec);
         state.expenses.push(rec);
@@ -944,9 +1281,56 @@ function renderGastos() {
     };
   });
 
-  // Alta de gasto eventual
+  // Al elegir partida fija se autollenan categoría/cuenta/concepto
+  document.getElementById("ev-link").onchange = e => {
+    const opt = e.target.selectedOptions[0];
+    if (!opt?.value) return;
+    const [tid, vidRaw] = opt.value.split("|");
+    const t = state.expenseTemplates.find(x => x.id === tid);
+    if (!t) return;
+    const v = vidRaw ? t.variants?.find(x => x.id === vidRaw) : null;
+    document.getElementById("ev-category").value = t.category;
+    document.getElementById("ev-account").value = t.accountId;
+    document.getElementById("ev-concept").value = v ? `${t.name} · ${v.label}` : t.name;
+  };
+
+  // Alta de gasto: si se eligió partida fija actualiza ESA fila del mes; si no, crea un único
   document.getElementById("exp-event-form").onsubmit = e => {
     e.preventDefault();
+    const link = document.getElementById("ev-link").value;
+    if (link) {
+      const [tid, vidRaw] = link.split("|");
+      const vid = vidRaw || null;
+      const t = state.expenseTemplates.find(x => x.id === tid);
+      if (!t) return;
+      const v = vid ? t.variants?.find(x => x.id === vid) : null;
+      const period = document.getElementById("ev-period").value || m;
+      const amount = parseFloat(document.getElementById("ev-amount").value) || 0;
+      const isPaid = document.getElementById("ev-status").value === "pagado";
+      const status = isPaid ? "pagado" : "pendiente";
+      const accountId = document.getElementById("ev-account").value || t.accountId;
+      const concept = v ? `${t.name} · ${v.label}` : t.name;
+      const rec = expenseFor(t.id, period, vid);
+      if (rec) {
+        removeExpenseContribution(rec);
+        Object.assign(rec, {
+          amount, status, accountId,
+          paidDate: isPaid ? (rec.paidDate || new Date().toISOString().slice(0, 10)) : "",
+        });
+        addExpenseContribution(rec);
+      } else {
+        const nw = {
+          id: uid(), templateId: t.id, kind: "fijo", variantId: vid,
+          concept, category: t.category, amount, period, status,
+          paidDate: isPaid ? new Date().toISOString().slice(0, 10) : "",
+          accountId, ...coverSnapshot(t), notes: "", createdAt: Date.now(),
+        };
+        addExpenseContribution(nw);
+        state.expenses.push(nw);
+      }
+      save(); render();
+      return;
+    }
     const rec = {
       id: uid(), templateId: null, kind: "eventual",
       concept: document.getElementById("ev-concept").value.trim() || "Gasto",
@@ -972,9 +1356,48 @@ function renderGastos() {
       if (!t) return;
       const f = el.dataset.tplField;
       if (f === "active") t.active = el.checked;
+      else if (f === "domiciliado") t.domiciliado = el.checked;
       else if (f === "amount") t.amount = parseFloat(el.value) || 0;
+      else if (f === "coverAmount") t.coverAmount = parseFloat(el.value) || 0;
       else if (f === "payDay") t.payDay = parseInt(el.value, 10) || null;
+      else if (f === "freq") t.freq = parseInt(el.value, 10) || 1;
+      else if (f === "coverClientId") t.coverClientId = el.value || null;
       else t[f] = el.value;
+      save(); render();
+    };
+  });
+  // Variantes de plantilla (Apps, líneas de celular, gas…)
+  view.querySelectorAll("[data-tplv-field]").forEach(el => {
+    el.onchange = () => {
+      const t = state.expenseTemplates.find(x => x.id === el.dataset.tid);
+      const v = t?.variants?.find(x => x.id === el.dataset.vid);
+      if (!v) return;
+      const f = el.dataset.tplvField;
+      if (f === "amount") v.amount = parseFloat(el.value) || 0;
+      else v[f] = el.value;
+      save(); render();
+    };
+  });
+  view.querySelectorAll("[data-add-variant]").forEach(el => {
+    el.onclick = () => {
+      const t = state.expenseTemplates.find(x => x.id === el.dataset.addVariant);
+      if (!t) return;
+      if (!Array.isArray(t.variants)) t.variants = [];
+      t.variants.push({ id: uid(), label: "Nueva", amount: 0 });
+      save(); render();
+    };
+  });
+  view.querySelectorAll("[data-del-variant]").forEach(el => {
+    el.onclick = () => {
+      const [tid, vid] = el.dataset.delVariant.split("|");
+      const t = state.expenseTemplates.find(x => x.id === tid);
+      const v = t?.variants?.find(x => x.id === vid);
+      if (!t || !v) return;
+      const n = state.expenses.filter(e => e.templateId === tid && e.variantId === vid).length;
+      if (!confirm(`¿Quitar la variante "${v.label}"${n ? ` y sus ${n} registro(s)` : ""}?`)) return;
+      t.variants = t.variants.filter(x => x.id !== vid);
+      if (!t.variants.length) t.variants = null;
+      state.expenses = state.expenses.filter(e => !(e.templateId === tid && e.variantId === vid));
       save(); render();
     };
   });
@@ -987,6 +1410,8 @@ function renderGastos() {
       amount: parseFloat(document.getElementById("nt-amount").value) || 0,
       payDay: parseInt(document.getElementById("nt-day").value, 10) || null,
       accountId: document.getElementById("nt-account").value,
+      freq: 1, domiciliado: false, coverClientId: null, coverAmount: 0,
+      variants: null,
       startPeriod: document.getElementById("nt-start").value || now,
       active: true,
     });
@@ -1039,6 +1464,143 @@ function renderGastos() {
   });
 }
 
+/* ---------- Vista: Gráficas ---------- */
+
+const CAT_COLORS = ["#6c8cff", "#34d399", "#fbbf24", "#f87171", "#c084fc", "#22d3ee", "#fb923c", "#a3e635", "#f472b6", "#94a3b8"];
+
+function renderGraficas() {
+  const now = currentPeriod();
+  const n = ui.gRange || 6;
+  const months = eachPeriod(shiftPeriod(now, -(n - 1)), now);
+  const inRange = p => months.includes(p);
+
+  const cobrado = {}, gastado = {}, porCobrar = {};
+  months.forEach(m => { cobrado[m] = 0; gastado[m] = 0; porCobrar[m] = 0; });
+
+  state.charges.forEach(p => {
+    const key = p.paidIn || p.period;
+    if (p.status === "pagado" && inRange(key)) cobrado[key] = (cobrado[key] || 0) + p.amount;
+    else if (p.status !== "pagado" && inRange(p.period)) porCobrar[p.period] = (porCobrar[p.period] || 0) + p.amount;
+  });
+  // mensualidades esperadas que aún no existen como registro
+  virtualPendings(now).forEach(v => { if (inRange(v.period)) porCobrar[v.period] += v.amount; });
+  state.expenses.forEach(e => {
+    if (!inRange(e.period)) return;
+    if (e.status === "pagado") gastado[e.period] = (gastado[e.period] || 0) + e.amount;
+    else porCobrar[e.period] = (porCobrar[e.period] || 0) + e.amount;
+  });
+  virtualExpensePendings(now).forEach(v => { if (inRange(v.period)) porCobrar[v.period] += v.amount; });
+
+  const totCob = months.reduce((s, m) => s + cobrado[m], 0);
+  const totGas = months.reduce((s, m) => s + gastado[m], 0);
+  const totPen = months.reduce((s, m) => s + porCobrar[m], 0);
+
+  // Estimado del mes siguiente (preview tenüe): lo esperado por plantilla/virtual + pendientes de ese mes
+  const preview = shiftPeriod(now, 1);
+  const estIn = virtualPendings(preview).filter(v => v.period === preview).reduce((s, v) => s + v.amount, 0)
+    + state.charges.filter(p => p.status !== "pagado" && p.period === preview).reduce((s, p) => s + p.amount, 0);
+  const estOut = virtualExpensePendings(preview).filter(v => v.period === preview).reduce((s, v) => s + v.amount, 0)
+    + state.expenses.filter(e => e.status !== "pagado" && e.period === preview).reduce((s, e) => s + e.amount, 0);
+
+  const maxV = Math.max(...months.map(m => Math.max(cobrado[m], gastado[m])), estIn, estOut, 1);
+
+  // Gastos pagados por categoría en el rango
+  const byCat = {};
+  state.expenses.forEach(e => {
+    if (e.status === "pagado" && inRange(e.period)) {
+      const c = e.category || "Otros";
+      byCat[c] = (byCat[c] || 0) + e.amount;
+    }
+  });
+  const catEntries = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
+  const catTotal = catEntries.reduce((s, [, v]) => s + v, 0) || 1;
+  let acc = 0;
+  const catSegs = catEntries.map(([c, v], i) => {
+    const from = acc / catTotal * 100; acc += v;
+    return { c, v, color: CAT_COLORS[i % CAT_COLORS.length], from, to: acc / catTotal * 100 };
+  });
+
+  // Cobrado por cliente en el rango
+  const byCli = {};
+  state.charges.forEach(p => {
+    if (p.status === "pagado" && inRange(p.paidIn || p.period)) {
+      byCli[p.clientId] = (byCli[p.clientId] || 0) + p.amount;
+    }
+  });
+  const cliEntries = Object.entries(byCli).sort((a, b) => b[1] - a[1]);
+  const cliMax = Math.max(...cliEntries.map(([, v]) => v), 1);
+
+  view.innerHTML = `
+    <div class="toolbar">
+      <strong>Últimos ${n} meses</strong>
+      <span class="spacer"></span>
+      ${[3, 6, 12].map(k => `<button class="btn btn-ghost btn-small range-btn${n === k ? " active" : ""}" data-grange="${k}">${k} meses</button>`).join("")}
+    </div>
+    <div class="cards">
+      <div class="card green"><div class="label">Cobrado</div><div class="value">${fmt(totCob)}</div></div>
+      <div class="card red"><div class="label">Gastado</div><div class="value">${fmt(totGas)}</div></div>
+      <div class="card ${totCob - totGas < 0 ? "red" : "green"}"><div class="label">Neto</div><div class="value">${fmt(totCob - totGas)}</div></div>
+      <div class="card amber"><div class="label">Por cobrar</div><div class="value">${fmt(totPen)}</div></div>
+    </div>
+
+    <div class="section-title">Flujo mensual — cobrado vs gastado</div>
+    <div class="panel">
+      <div class="chart-flex">
+        ${months.map(m => `
+          <div class="chart-col" title="${periodLabel(m)} · cobrado ${fmt(cobrado[m])} · gastado ${fmt(gastado[m])} · por cobrar ${fmt(porCobrar[m])}">
+            <div class="chart-bars">
+              <div class="chart-bar in" style="height:${Math.max(2, cobrado[m] / maxV * 140)}px"></div>
+              <div class="chart-bar out" style="height:${Math.max(2, gastado[m] / maxV * 140)}px"></div>
+            </div>
+            <div class="mlabel">${MONTHS[monthOf(m) - 1]}</div>
+          </div>`).join("")}
+        <div class="chart-col preview" title="${periodLabel(preview)} (estimado) · cobro est. ${fmt(estIn)} · gasto est. ${fmt(estOut)}">
+          <div class="chart-bars">
+            <div class="chart-bar in prev" style="height:${Math.max(2, estIn / maxV * 140)}px"></div>
+            <div class="chart-bar out prev" style="height:${Math.max(2, estOut / maxV * 140)}px"></div>
+          </div>
+          <div class="mlabel">${MONTHS[monthOf(preview) - 1]}*</div>
+        </div>
+      </div>
+      <div class="chart-legend">
+        <span><i style="background:var(--green)"></i> Cobrado</span>
+        <span><i style="background:var(--red)"></i> Gastado</span>
+        <span><i style="background:var(--green);opacity:.4"></i><i style="background:var(--red);opacity:.4"></i> * estimado</span>
+        <span class="muted">(pasa el cursor para ver importes)</span>
+      </div>
+    </div>
+
+    <div class="section-title">Gastos por categoría</div>
+    <div class="panel">
+      ${catTotal > 0 && catEntries.length ? `
+        <div class="donut-wrap">
+          <div class="donut" style="background:conic-gradient(${catSegs.map(s => `${s.color} ${s.from}% ${s.to}%`).join(",")})">
+            <div class="donut-center">${fmt(catTotal)}</div>
+          </div>
+          <div class="legend">
+            ${catSegs.map(s => `<div><span class="dot" style="background:${s.color}"></span>${esc(s.c)} · <strong>${fmt(s.v)}</strong> <span class="muted">(${Math.round(s.v / catTotal * 100)}%)</span></div>`).join("")}
+          </div>
+        </div>` : `<div class="empty-state">Sin gastos registrados en el periodo.</div>`}
+    </div>
+
+    <div class="section-title">Cobrado por cliente</div>
+    <div class="panel">
+      ${cliEntries.length ? `<div class="hbars">
+        ${cliEntries.map(([cid, v]) => {
+          const c = clientById(cid);
+          return `<div class="hbar-row">
+            <span class="name">${c ? esc(c.name) : "—"}</span>
+            <span class="track"><span class="fill" style="display:block;width:${v / cliMax * 100}%"></span></span>
+            <span class="val">${fmt(v)}</span>
+          </div>`;
+        }).join("")}
+      </div>` : `<div class="empty-state">Sin cobros en el periodo.</div>`}
+    </div>
+  `;
+
+  view.querySelectorAll("[data-grange]").forEach(b => b.onclick = () => { ui.gRange = +b.dataset.grange; render(); });
+}
+
 /* ---------- Modal de gasto ---------- */
 
 const eBackdrop = document.getElementById("expense-modal-backdrop");
@@ -1056,6 +1618,9 @@ function openExpenseModal(e) {
     .map(a => `<option value="${a.id}"${a.id === e.accountId ? " selected" : ""}>${esc(a.name)}</option>`).join("");
   document.getElementById("em-status").value = e.status || "pendiente";
   document.getElementById("em-paiddate").value = e.paidDate || "";
+  document.getElementById("em-fundclient").innerHTML = `<option value="">— pago con cuenta —</option>` +
+    state.clients.map(c => `<option value="${c.id}"${e.coverClientId === c.id ? " selected" : ""}>${esc(c.name)}</option>`).join("");
+  document.getElementById("em-fundamount").value = e.coverAmount || "";
   document.getElementById("em-kind").textContent = e.kind === "eventual" ? "eventual" : "fijo";
   document.getElementById("btn-delete-expense").hidden = false;
   toggleExpensePaidRow();
@@ -1083,6 +1648,8 @@ eForm.onsubmit = ev => {
     status: isPaid ? "pagado" : "pendiente",
     paidDate: isPaid ? (document.getElementById("em-paiddate").value || new Date().toISOString().slice(0, 10)) : "",
     accountId: document.getElementById("em-account").value,
+    coverClientId: document.getElementById("em-fundclient").value || null,
+    coverAmount: parseFloat(document.getElementById("em-fundamount").value) || 0,
   };
   if (old) Object.assign(old, data);
   else state.expenses.push({
@@ -1133,6 +1700,9 @@ function openPaymentModal(charge, defaults = {}) {
   document.getElementById("f-paidin").value = charge?.paidIn || charge?.period || defaults.period || currentPeriod();
   document.getElementById("f-concept").value = charge?.concept || "";
   document.getElementById("f-sync-service").checked = false;
+  document.getElementById("f-account").innerHTML = `<option value="">— ninguna —</option>` +
+    state.accounts.map(a => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+  document.getElementById("f-account").value = charge?.accountId || "";
   populateServices(charge?.serviceId || defaults.serviceId || "");
   toggleServiceRow();
 
@@ -1186,14 +1756,21 @@ form.onsubmit = e => {
     status: document.getElementById("f-status").value,
     paidDate: isPaid ? document.getElementById("f-paiddate").value : "",
     paidIn: isPaid && paidIn !== period ? paidIn : null,
+    accountId: document.getElementById("f-account").value || null,
     concept: rawConcept || (sv ? `${sv.name} ${periodLabel(period)}` : ""),
   };
   if (data.status === "pagado" && !data.paidDate) data.paidDate = new Date().toISOString().slice(0, 10);
   if (id) {
     const p = state.charges.find(x => x.id === id);
-    if (p) Object.assign(p, data);
+    if (p) {
+      removeChargeContribution(p);
+      Object.assign(p, data);
+      addChargeContribution(p);
+    }
   } else {
-    state.charges.push({ id: uid(), createdAt: Date.now(), notes: "", ...data });
+    const nw = { id: uid(), createdAt: Date.now(), notes: "", ...data };
+    state.charges.push(nw);
+    addChargeContribution(nw);
   }
   // Opción: propagar el monto al servicio para los meses futuros
   if (sv && document.getElementById("f-sync-service").checked) sv.amount = data.amount;
@@ -1203,6 +1780,8 @@ form.onsubmit = e => {
 document.getElementById("btn-delete-payment").onclick = () => {
   const id = document.getElementById("f-id").value;
   if (!id || !confirm("¿Eliminar este cobro?")) return;
+  const p = state.charges.find(x => x.id === id);
+  if (p) removeChargeContribution(p);
   state.charges = state.charges.filter(p => p.id !== id);
   save(); closeModal(); render();
 };
@@ -1214,6 +1793,7 @@ document.getElementById("btn-delete-service").onclick = () => {
   if (!sv) return;
   const n = state.charges.filter(p => p.serviceId === sv.id).length;
   if (!confirm(`¿Eliminar el servicio "${sv.name}" y sus ${n} cobro(s)?`)) return;
+  state.charges.filter(p => p.serviceId === sv.id).forEach(removeChargeContribution);
   state.services = state.services.filter(s => s.id !== sv.id);
   state.charges = state.charges.filter(p => p.serviceId !== sv.id);
   save(); closeModal(); render();
@@ -1294,11 +1874,13 @@ view.addEventListener("click", e => {
         concept: `${sv.name} ${periodLabel(period)}`, amount: expectedAmount(sv, period),
         status: "pagado", paidDate: today, notes: "", createdAt: Date.now(),
       });
+      addChargeContribution(state.charges[state.charges.length - 1]);
     } else {
       const p = state.charges.find(x => x.id === key);
       if (!p) return;
       p.status = "pagado";
       if (!p.paidDate) p.paidDate = today;
+      addChargeContribution(p);
     }
     save(); render();
     return;

@@ -203,6 +203,31 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .matrix th.qnav, .matrix td.qarrow { padding: 4px; text-align: center; width: 30px; }
 .q-arrow { padding: 2px 9px; font-weight: 700; font-size: 15px; line-height: 1; }
 
+/* ---------- Gráficas ---------- */
+.chart-flex { display: flex; gap: 10px; align-items: flex-end; padding: 8px 4px 0; }
+.chart-col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.chart-bars { display: flex; gap: 3px; align-items: flex-end; height: 150px; }
+.chart-bar { width: 13px; border-radius: 3px 3px 0 0; min-height: 2px; }
+.chart-bar.in { background: var(--green); }
+.chart-bar.out { background: var(--red); }
+.chart-bar.prev { opacity: .4; }
+.chart-col.preview .mlabel { color: var(--accent); font-weight: 700; }
+.chart-col .mlabel { font-size: 10px; color: var(--muted); }
+.chart-legend { display: flex; gap: 16px; align-items: center; padding: 10px 6px 4px; font-size: 12px; color: var(--muted); }
+.chart-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; }
+.donut-wrap { display: flex; gap: 22px; align-items: center; flex-wrap: wrap; padding: 6px; }
+.donut { width: 150px; height: 150px; border-radius: 50%; position: relative; flex: none; }
+.donut::after { content: ""; position: absolute; inset: 34px; background: var(--panel); border-radius: 50%; }
+.donut-center { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 15px; z-index: 1; }
+.legend { display: flex; flex-direction: column; gap: 7px; font-size: 12px; }
+.legend .dot { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 6px; }
+.hbars { display: flex; flex-direction: column; gap: 9px; padding: 6px; }
+.hbar-row { display: flex; align-items: center; gap: 10px; font-size: 12px; }
+.hbar-row .name { width: 120px; flex: none; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hbar-row .track { flex: 1; background: var(--panel-2); border-radius: 6px; height: 14px; overflow: hidden; }
+.hbar-row .fill { height: 100%; background: var(--accent); border-radius: 6px; }
+.hbar-row .val { width: 100px; flex: none; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
+
 /* ---------- Footer ---------- */
 .footer {
   text-align: center;
