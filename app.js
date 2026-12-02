@@ -242,7 +242,8 @@ let ui = {
   tab: "mensualidades",
   qStart: quarterStart(),
   cardRange: 1,   // 1 = mes | 3 = trimestre | 6 = semestre (anclado a la vista)
-  sort: null,     // name-asc | name-desc | paid | pend | null
+  sort: null,     // name-asc | name-desc | paid | pend | fecha | fecha-desc | null
+  sortMonth: null,// mes cuyo criterio de fecha usa el orden "fecha"
   selMonth: null, // mes elegido para las tarjetas cuando cardRange = 1
   expMonth: currentPeriod(), // mes visible en la pestaña Gastos
   gRange: 6,                 // meses visibles en Gráficas
@@ -634,7 +635,15 @@ function renderMensualidades() {
         : `Esperada${drag} · clic para registrar como pagado`;
       return `<td class="cell"><span class="matrix-cell ${cls} clickable" data-cell="${sv.id}|${period}" title="${tip}">${fmt(amt)}</span></td>`;
     }).join("");
-    return { sv, c, rowTotal, rowPend: debt, cells };
+    // Fecha de cobro del mes seleccionado: real si ya está pagado; si no, el día esperado (payDay)
+    let sd = "";
+    if (ui.selMonth && ui.selMonth >= sv.startPeriod) {
+      const ch = mensualidadFor(sv.id, ui.selMonth);
+      sd = ch && effectiveStatus(ch) === "pagado"
+        ? (ch.paidDate || `${ch.paidIn || ch.period}-15`)
+        : `${ui.selMonth}-${String(Math.min(sv.payDay || 10, 28)).padStart(2, "0")}`;
+    }
+    return { sv, c, rowTotal, rowPend: debt, cells, sd };
   });
 
 
@@ -671,7 +680,10 @@ function renderMensualidades() {
       const tip = `${STATUS_LABEL[st]} · ${fmt(p.amount)}${p.period !== colPeriod ? " · de " + periodLabel(p.period) : ""}`;
       return `<td class="cell"><span class="matrix-cell ${cls} clickable" data-cargo-cell="${p.id}" title="${tip}">${fmt(p.amount)}</span></td>`;
     }).join("");
-    return { p, c, st, html: `<tr><td class="client-col">${c ? clientTag(c, "ct-cargo") : ""} <strong>${esc(p.concept || "Cargo único")}</strong>
+    // Fecha de cobro del cargo: real si pagado; si no, fin del mes en que se muestra
+    const sd = st === "pagado" ? (p.paidDate || `${p.paidIn || p.period}-15`)
+      : `${colPeriod}-25`;
+    return { p, c, st, sd, html: `<tr><td class="client-col">${c ? clientTag(c, "ct-cargo") : ""} <strong>${esc(p.concept || "Cargo único")}</strong>
       <div class="muted" style="font-size:11px">cargo único · ${periodLabel(p.period)}</div></td>
       <td class="qarrow"></td>${cells}<td class="qarrow"></td></tr>` };
   });
@@ -679,11 +691,11 @@ function renderMensualidades() {
   // Filas unificadas (mensualidades + cargos) con orden por encabezado:
   // nombre A→Z/Z→A, por empresa, por tipo, cobrados arriba, deudores arriba
   const displayRows = [
-    ...svcRows.map(r => ({ kind: "mensualidad", cn: r.c?.name || "", nm: r.sv.name,
+    ...svcRows.map(r => ({ kind: "mensualidad", cn: r.c?.name || "", nm: r.sv.name, sd: r.sd,
       rowTotal: r.rowTotal, rowPend: r.rowPend,
       html: `<tr><td class="client-col">${r.c ? clientTag(r.c, "ct-mens") : ""} <strong>${esc(r.sv.name)}</strong></td>
         <td class="qarrow"></td>${r.cells}<td class="qarrow"></td></tr>` })),
-    ...cargoObjs.map(o => ({ kind: "cargo", cn: o.c?.name || "", nm: o.p.concept || "Cargo único",
+    ...cargoObjs.map(o => ({ kind: "cargo", cn: o.c?.name || "", nm: o.p.concept || "Cargo único", sd: o.sd,
       rowTotal: o.st === "pagado" ? o.p.amount : 0, rowPend: o.st === "pagado" ? 0 : o.p.amount, html: o.html })),
   ];
   const byName = (a, b) => a.nm.localeCompare(b.nm, "es");
@@ -694,6 +706,14 @@ function renderMensualidades() {
   else if (ui.sort === "tipo") displayRows.sort(mFirst);
   else if (ui.sort === "paid") displayRows.sort((a, b) => b.rowTotal - a.rowTotal);
   else if (ui.sort === "pend") displayRows.sort((a, b) => b.rowPend - a.rowPend);
+  else if (ui.sort === "fecha" || ui.sort === "fecha-desc") {
+    const sgn = ui.sort === "fecha" ? 1 : -1;
+    displayRows.sort((a, b) => {
+      const ea = a.sd ? 0 : 1, eb = b.sd ? 0 : 1;
+      if (ea !== eb) return ea - eb;
+      return ((a.sd || "").localeCompare(b.sd || "") * sgn) || byName(a, b);
+    });
+  }
   const rows = displayRows.map(r => r.html).join("");
 
   // Pie: "Por cobrar" por columna = lo que le toca a ESE mes (el arrastre ya se ve en las celdas rojas).
@@ -723,7 +743,7 @@ function renderMensualidades() {
       <div class="card red"><div class="label">Adeudos anteriores</div><div class="value">${fmt(adeudosTot)}</div><div class="hint">${adeudos.length} adeudo(s) arrastrado(s)</div></div>
     </div>
     <div class="table-wrap"><table class="matrix">
-      <thead><tr><th class="client-col sortable" id="sort-name"      title="Ordenar: nombre / empresa / tipo / deudores / cobrados">Servicio / cargo ${{ "name-asc": "▲", "name-desc": "▼", empresa: "· empresa", tipo: "· tipo", pend: "· deudores", paid: "· cobrados" }[ui.sort] || ""}</th><th class="qnav"><button class="btn btn-ghost q-arrow" id="q-prev" title="Trimestre anterior">‹</button></th>${cols.map(p => `<th class="month-th${p < now ? " past" : ""}" data-month="${p}" style="text-align:center" title="Ver tarjetas de ${periodLabel(p)}">${MONTHS[monthOf(p) - 1]}${ui.cardRange === 1 && p === ui.selMonth ? `<span class="month-badge"></span>` : ""}</th>`).join("")}<th class="qnav"><button class="btn btn-ghost q-arrow" id="q-next" title="Siguiente trimestre">›</button></th></tr></thead>
+      <thead><tr><th class="client-col sortable" id="sort-name"      title="Ordenar: nombre / empresa / tipo / deudores / cobrados / fecha">Servicio / cargo ${{ "name-asc": "▲", "name-desc": "▼", empresa: "· empresa", tipo: "· tipo", pend: "· deudores", paid: "· cobrados", fecha: `· fecha ${MONTHS[monthOf(ui.sortMonth || qs) - 1]} ▲`, "fecha-desc": `· fecha ${MONTHS[monthOf(ui.sortMonth || qs) - 1]} ▼` }[ui.sort] || ""}</th><th class="qnav"><button class="btn btn-ghost q-arrow" id="q-prev" title="Trimestre anterior">‹</button></th>${cols.map(p => `<th class="month-th${p < now ? " past" : ""}" data-month="${p}" style="text-align:center" title="Ver tarjetas de ${periodLabel(p)}">${MONTHS[monthOf(p) - 1]}${ui.cardRange === 1 && p === ui.selMonth ? `<span class="month-badge"></span>` : ""}</th>`).join("")}<th class="qnav"><button class="btn btn-ghost q-arrow" id="q-next" title="Siguiente trimestre">›</button></th></tr></thead>
       <tbody>${rows || `<tr><td colspan="6" class="empty-state">Sin servicios ni cargos.</td></tr>`}</tbody>
       <tfoot>
         <tr class="foot-cob"><td class="client-col"><strong>Cobrado</strong></td><td class="qarrow"></td>${monthTotals.map((t, i) => `<td class="cell foot-val${ui.cardRange === 1 && cols[i] === ui.selMonth ? " sel" : ""}">${t ? fmt(t) : ""}</td>`).join("")}<td class="qarrow"></td></tr>
@@ -748,10 +768,16 @@ function renderMensualidades() {
     );
   }
 
-  // Clic en el encabezado de cualquier mes -> tarjetas de ese mes
+  // Clic en el encabezado de cualquier mes -> tarjetas de ese mes + orden por fecha de cobro
+  // (repetir clic en el mismo mes alterna ascendente/descendente)
   view.querySelectorAll(".month-th").forEach(th => th.onclick = () => {
-    ui.selMonth = th.dataset.month;
+    const m = th.dataset.month;
+    ui.selMonth = m;
     ui.cardRange = 1;
+    if (ui.sortMonth === m && ui.sort === "fecha-desc") ui.sort = "fecha";
+    else if (ui.sortMonth === m && ui.sort === "fecha") ui.sort = "fecha-desc";
+    else ui.sort = "fecha";
+    ui.sortMonth = m;
     render();
   });
 
