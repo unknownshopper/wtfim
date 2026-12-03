@@ -1500,16 +1500,21 @@ function renderGraficas() {
   const months = eachPeriod(shiftPeriod(now, -(n - 1)), now);
   const inRange = p => months.includes(p);
 
-  const cobrado = {}, gastado = {}, porCobrar = {};
-  months.forEach(m => { cobrado[m] = 0; gastado[m] = 0; porCobrar[m] = 0; });
+  const cobrado = {}, gastado = {}, porCobrar = {}, esperado = {};
+  months.forEach(m => { cobrado[m] = 0; gastado[m] = 0; porCobrar[m] = 0; esperado[m] = 0; });
 
   state.charges.forEach(p => {
     const key = p.paidIn || p.period;
     if (p.status === "pagado" && inRange(key)) cobrado[key] = (cobrado[key] || 0) + p.amount;
-    else if (p.status !== "pagado" && inRange(p.period)) porCobrar[p.period] = (porCobrar[p.period] || 0) + p.amount;
+    else if (p.status !== "pagado" && inRange(p.period)) {
+      porCobrar[p.period] = (porCobrar[p.period] || 0) + p.amount;
+      esperado[p.period] += p.amount;
+    }
   });
   // mensualidades esperadas que aún no existen como registro
-  virtualPendings(now).forEach(v => { if (inRange(v.period)) porCobrar[v.period] += v.amount; });
+  virtualPendings(now).forEach(v => {
+    if (inRange(v.period)) { porCobrar[v.period] += v.amount; esperado[v.period] += v.amount; }
+  });
   state.expenses.forEach(e => {
     if (!inRange(e.period)) return;
     if (e.status === "pagado") gastado[e.period] = (gastado[e.period] || 0) + e.amount;
@@ -1528,7 +1533,7 @@ function renderGraficas() {
   const estOut = virtualExpensePendings(preview).filter(v => v.period === preview).reduce((s, v) => s + v.amount, 0)
     + state.expenses.filter(e => e.status !== "pagado" && e.period === preview).reduce((s, e) => s + e.amount, 0);
 
-  const maxV = Math.max(...months.map(m => Math.max(cobrado[m], gastado[m])), estIn, estOut, 1);
+  const maxV = Math.max(...months.map(m => Math.max(cobrado[m] + esperado[m], gastado[m])), estIn, estOut, 1);
 
   // Gastos pagados por categoría en el rango
   const byCat = {};
@@ -1573,9 +1578,12 @@ function renderGraficas() {
     <div class="panel">
       <div class="chart-flex">
         ${months.map(m => `
-          <div class="chart-col" title="${periodLabel(m)} · cobrado ${fmt(cobrado[m])} · gastado ${fmt(gastado[m])} · por cobrar ${fmt(porCobrar[m])}">
+          <div class="chart-col" title="${periodLabel(m)} · cobrado ${fmt(cobrado[m])} · esperado ${fmt(esperado[m])} · gastado ${fmt(gastado[m])} · por cobrar ${fmt(porCobrar[m])}">
             <div class="chart-bars">
-              <div class="chart-bar in" style="height:${Math.max(2, cobrado[m] / maxV * 140)}px"></div>
+              <div class="chart-stack">
+                ${esperado[m] > 0 ? `<div class="chart-bar in exp" style="height:${Math.max(2, esperado[m] / maxV * 140)}px"></div>` : ""}
+                <div class="chart-bar in" style="height:${Math.max(2, cobrado[m] / maxV * 140)}px"></div>
+              </div>
               <div class="chart-bar out" style="height:${Math.max(2, gastado[m] / maxV * 140)}px"></div>
             </div>
             <div class="mlabel">${MONTHS[monthOf(m) - 1]}</div>
@@ -1590,6 +1598,7 @@ function renderGraficas() {
       </div>
       <div class="chart-legend">
         <span><i style="background:var(--green)"></i> Cobrado</span>
+        <span><i style="background:repeating-linear-gradient(-45deg,var(--green) 0 2px,transparent 2px 5px);opacity:.7"></i> Esperado cobro</span>
         <span><i style="background:var(--red)"></i> Gastado</span>
         <span><i style="background:var(--green);opacity:.4"></i><i style="background:var(--red);opacity:.4"></i> * estimado</span>
         <span class="muted">(pasa el cursor para ver importes)</span>

@@ -211,6 +211,12 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .chart-bar.in { background: var(--green); }
 .chart-bar.out { background: var(--red); }
 .chart-bar.prev { opacity: .4; }
+.chart-stack { display: flex; flex-direction: column; justify-content: flex-end; }
+.chart-stack .chart-bar.in { border-radius: 0; }
+.chart-stack .chart-bar.in:only-child { border-radius: 3px 3px 0 0; }
+.chart-stack .chart-bar.in.exp { border-radius: 3px 3px 0 0;
+  background: repeating-linear-gradient(-45deg,
+    rgba(52,211,153,.65) 0 2.5px, rgba(52,211,153,.12) 2.5px 5.5px); }
 .chart-col.preview .mlabel { color: var(--accent); font-weight: 700; }
 .chart-col .mlabel { font-size: 10px; color: var(--muted); }
 .chart-legend { display: flex; gap: 16px; align-items: center; padding: 10px 6px 4px; font-size: 12px; color: var(--muted); }
