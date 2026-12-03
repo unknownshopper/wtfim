@@ -495,6 +495,7 @@ function backfillIncomeHistory(now = currentPeriod()) {
   for (const sv of state.services) {
     if (!sv.active || !clientById(sv.clientId)?.active) continue;
     for (const period of eachPeriod(from, to)) {
+      if (period < sv.startPeriod) continue;
       if (mensualidadFor(sv.id, period)) continue;
       const amount = expectedAmount(sv, period);
       if (amount <= 0) continue;
