@@ -238,6 +238,7 @@ function save(s = state) {
 }
 
 let state = load();
+const bootSavedAt = state.savedAt || 0; // savedAt real al arrancar: los backfills del primer render no deben hacer "más nuevo" al local
 let ui = {
   tab: "mensualidades",
   qStart: quarterStart(),
@@ -2037,7 +2038,7 @@ async function bootSync() {
     if (remote) ensureFinance(remote);
     if (!remote) {
       await remoteSave(state);
-    } else if ((remote.savedAt || 0) >= (state.savedAt || 0)) {
+    } else if ((remote.savedAt || 0) >= bootSavedAt) {
       // Remoto gana en empate: semillas y estados viejos (sin savedAt) ceden
       state = remote;
       localStorage.setItem(LS_KEY, JSON.stringify(state));
