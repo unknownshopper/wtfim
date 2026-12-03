@@ -2001,7 +2001,7 @@ const sbHeaders = () => ({
 });
 
 async function remoteLoad() {
-  const res = await fetch(`${CFG.url}/rest/v1/wtfim_state?id=eq.1&select=data`, { headers: sbHeaders() });
+  const res = await fetch(`${CFG.url}/rest/v1/wtfim_state?id=eq.1&select=data`, { headers: sbHeaders(), cache: "no-store" });
   if (!res.ok) throw new Error("remoteLoad " + res.status);
   const rows = await res.json();
   return rows[0]?.data || null;
