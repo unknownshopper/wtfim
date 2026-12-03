@@ -2001,7 +2001,7 @@ const sbHeaders = () => ({
 });
 
 async function remoteLoad() {
-  const res = await fetch(`${CFG.url}/rest/v1/wtfim_state?id=eq.1&select=data`, { headers: sbHeaders(), cache: "no-store" });
+  const res = await fetch(`${CFG.url}/rest/v1/wtfim_state?id=eq.2&select=data`, { headers: sbHeaders(), cache: "no-store" });
   if (!res.ok) throw new Error("remoteLoad " + res.status);
   const rows = await res.json();
   return rows[0]?.data || null;
@@ -2011,7 +2011,7 @@ async function remoteSave(data) {
   const res = await fetch(`${CFG.url}/rest/v1/wtfim_state`, {
     method: "POST",
     headers: { ...sbHeaders(), Prefer: "resolution=merge-duplicates,return=minimal" },
-    body: JSON.stringify([{ id: 1, data }]),
+    body: JSON.stringify([{ id: 2, data }]),
   });
   if (!res.ok) throw new Error("remoteSave " + res.status);
 }
