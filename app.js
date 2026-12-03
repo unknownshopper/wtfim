@@ -2016,8 +2016,9 @@ async function remoteSave(data) {
 }
 
 let saveTimer = null;
+let booting = true; // ningún push hasta que bootSync decida qué versión manda
 function queueRemoteSave() {
-  if (!syncEnabled()) return;
+  if (!syncEnabled() || booting) return;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
     setSync("busy");
@@ -2029,7 +2030,7 @@ function queueRemoteSave() {
 // Al arrancar: jala la nube si es mas reciente; si la nube esta vacia, sube lo local
 async function bootSync() {
   setSync("busy");
-  if (!syncEnabled()) { setSync(); return; }
+  if (!syncEnabled()) { booting = false; setSync(); return; }
   try {
     let remote = await remoteLoad();
     if (remote && Array.isArray(remote.payments)) remote = migrateV1(remote);
@@ -2050,6 +2051,7 @@ async function bootSync() {
     console.error("sync:", e);
     setSync("err");
   }
+  booting = false;
 }
 
 /* ---------- Init ---------- */
